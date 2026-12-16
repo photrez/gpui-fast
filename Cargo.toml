@@ -6,4 +6,6 @@ members = ["gpui-fast", "gpui-fast-linux", "gpui-fast-windows"]
 [patch.crates-io]
 gpui-fast = { path = "gpui-fast" }
 
-# Photrez: crates.io 0.1.13 plus App::set_pointer_hidden and Linux pointer hold.
+# Photrez: crates.io 0.1.13 plus App::set_pointer_hidden, Linux pointer hold,
+# and the external texture presentation seam (PlatformWindow::gpu_device,
+# Window::paint_external_texture) with the Windows backend.
