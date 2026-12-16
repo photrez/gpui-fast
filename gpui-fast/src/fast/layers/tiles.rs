@@ -298,6 +298,14 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_bounds(&surface.bounds, hasher);
             hash_mask(&surface.content_mask, tile, hasher);
         }
+        Primitive::ExternalTexture(texture) => {
+            // An external texture's pixels live outside the scene too; the
+            // generation tells textures of a recovered device apart.
+            hasher.write_u8(8);
+            hash_bounds(&texture.bounds, hasher);
+            hash_mask(&texture.content_mask, tile, hasher);
+            hasher.write_u64(texture.generation);
+        }
     }
 }
 

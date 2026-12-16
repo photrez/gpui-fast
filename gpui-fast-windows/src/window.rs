@@ -1094,6 +1094,15 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().gpu_specs().log_err()
     }
 
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        let renderer = self.state.renderer.borrow();
+        let devices = renderer.devices.as_ref()?;
+        Some(GpuDevice::new(
+            GpuHandle::new(devices.device.clone()),
+            devices.generation,
+        ))
+    }
+
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let scale_factor = self.state.scale_factor.get();
         let caret_position = POINT {

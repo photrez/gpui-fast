@@ -15,7 +15,7 @@
 use std::slice;
 
 use anyhow::{Context as _, Result};
-use gpui::{Path, PrimitiveBatch, ScaledPixels, Scene};
+use gpui::{Path, PrimitiveBatch, ScaledPixels, Scene, external_texture_slot};
 use windows::Win32::Graphics::{
     Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
     Direct3D11::{
@@ -54,6 +54,8 @@ pub(crate) struct Target<'a> {
     /// What the frame's paths are drawn through; `None` for targets that
     /// never draw paths.
     pub(crate) paths: Option<PathTargets<'a>>,
+    /// The generation of the device set this target draws with.
+    pub(crate) generation: u64,
 }
 
 /// The render target a frame's paths are drawn into and upstream's path
@@ -91,7 +93,7 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
         .annotation
         .as_ref()
         .is_some_and(|annotation| unsafe { annotation.GetStatus().as_bool() });
-    if capturing && scene.layers.frames.is_empty() {
+    if capturing && scene.layers.frames.is_empty() && scene.external_textures.is_empty() {
         return Ok(false);
     }
     let resources = renderer.resources.as_ref().context("resources missing")?;
@@ -101,6 +103,7 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
         atlas: &renderer.atlas,
         globals: &renderer.globals,
         paths: Some(PathTargets::of(resources)),
+        generation: devices.generation,
     };
     draw_scene(
         &target,
@@ -270,6 +273,38 @@ pub(crate) fn draw_scene_masked(
                 };
                 let pipeline = &pipelines.subpixel_sprites;
                 draw.instances(pipeline, range.start, range.len(), Some(&view))
+            }
+            PrimitiveBatch::PolychromeSprites { texture_id, range }
+                if external_texture_slot(texture_id).is_some() =>
+            {
+                let Some(slot) = external_texture_slot(texture_id) else {
+                    continue;
+                };
+                let Some(external) = scene.external_textures.get(slot) else {
+                    continue;
+                };
+                if external.generation != target.generation {
+                    continue;
+                }
+                let Some(view) = external.texture.downcast_ref::<ID3D11ShaderResourceView>() else {
+                    continue;
+                };
+                let view = Some(view.clone());
+                draw.instances(
+                    &pipelines.poly_sprites,
+                    range.start,
+                    range.len(),
+                    Some(&view),
+                )?;
+                // The texture may become a render target next frame; unbind
+                // it before then.
+                let none: [Option<ID3D11ShaderResourceView>; 1] = [None];
+                unsafe {
+                    device_context.VSSetShaderResources(0, Some(&none));
+                    device_context.PSSetShaderResources(0, Some(&none));
+                }
+                draw.state.forget_views();
+                Ok(())
             }
             PrimitiveBatch::PolychromeSprites { texture_id, range }
                 if composite::is_layer_texture(texture_id) =>

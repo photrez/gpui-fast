@@ -14,11 +14,12 @@ use std::slice;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AtlasKey, AtlasTile, Bounds, ContentMask, Corners, DevicePixels, Edges, FontId, GlyphId, Hsla,
-    ImageId, LayerFrame, LayerKey, MonochromeSprite, Path, PlatformAtlas, PolychromeSprite, Quad,
-    RenderGlyphParams, RenderImageParams, Rgba, ScaledPixels, Scene, SceneLayers, Shadow, Size,
-    SubpixelSprite, TileCoord, TransformationMatrix, Underline, layer_tile_id,
-    layer_tile_texture_id, linear_color_stop, linear_gradient, point, px, rgba, size,
+    AtlasKey, AtlasTile, Bounds, ContentMask, Corners, DevicePixels, Edges, ExternalTexture,
+    FontId, GlyphId, GpuHandle, Hsla, ImageId, LayerFrame, LayerKey, MonochromeSprite, Path,
+    PlatformAtlas, PolychromeSprite, Quad, RenderGlyphParams, RenderImageParams, Rgba,
+    ScaledPixels, Scene, SceneLayers, Shadow, Size, SubpixelSprite, TileCoord,
+    TransformationMatrix, Underline, layer_tile_id, layer_tile_texture_id, linear_color_stop,
+    linear_gradient, point, px, rgba, size,
 };
 use windows::Win32::{
     Foundation::HMODULE,
@@ -28,13 +29,14 @@ use windows::Win32::{
             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-            D3D11_RASTERIZER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-            D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
-            ID3D11DeviceContext, ID3D11Texture2D,
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAP_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SDK_VERSION,
+            D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice,
+            ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
         },
-        Dxgi::Common::DXGI_SAMPLE_DESC,
+        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
     },
 };
 
@@ -98,6 +100,34 @@ fn harness_renders_a_quad_at_the_right_pixels() {
     let pixels = harness.render(&scene, device_size(32, 32), rgba(0xffffffff));
     assert_eq!(pixel(&pixels, 32, 8, 8), [255, 0, 0, 255]);
     assert_eq!(pixel(&pixels, 32, 1, 1), [255, 255, 255, 255]);
+}
+
+#[test]
+fn an_external_texture_draws_only_at_its_device_generation() {
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no Direct3D 11 device");
+        return;
+    };
+    let view = external_view(&harness.device, [255, 0, 0, 255]).expect("external texture");
+    let area = sp(0., 0., 8., 8.);
+    let scene = |generation| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(ExternalTexture {
+            order: 0,
+            bounds: area,
+            content_mask: ContentMask { bounds: area },
+            size: size(DevicePixels(4), DevicePixels(4)),
+            texture: GpuHandle::new(view.clone()),
+            generation,
+        });
+        scene.finish();
+        scene
+    };
+    harness.generation = 7;
+    let current = harness.render(&scene(7), device_size(8, 8), rgba(0x000000ff));
+    assert_eq!(pixel(&current, 8, 4, 4), [255, 0, 0, 255]);
+    let stale = harness.render(&scene(6), device_size(8, 8), rgba(0x000000ff));
+    assert_eq!(pixel(&stale, 8, 4, 4), [0, 0, 0, 255]);
 }
 
 #[test]
@@ -788,6 +818,8 @@ struct Harness {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     frame: FrameState,
+    /// The device generation external textures are checked against.
+    generation: u64,
 }
 
 impl Harness {
@@ -810,6 +842,7 @@ impl Harness {
             globals,
             pipelines,
             frame: FrameState::default(),
+            generation: 0,
         })
     }
 
@@ -844,6 +877,7 @@ impl Harness {
                 atlas: &self.atlas,
                 globals: &self.globals,
                 paths: None,
+                generation: self.generation,
             };
             rasterize(&tiles, &mut self.pipelines, &mut self.frame, scene)?;
         }
@@ -872,6 +906,7 @@ impl Harness {
                 msaa_texture: &msaa_texture,
                 msaa_view: &msaa_view,
             }),
+            generation: self.generation,
         };
         let globals = create_globals(&self.device, width, height)?;
         // What `DirectXRenderer::pre_draw` binds.
@@ -946,6 +981,42 @@ fn set_rasterizer_state(device: &ID3D11Device, context: &ID3D11DeviceContext) ->
         context.RSSetState(state.as_ref());
     }
     Ok(())
+}
+
+/// An opaque 4x4 external texture of `color`, as an app-owned SRV.
+fn external_view(device: &ID3D11Device, color: [u8; 4]) -> Result<ID3D11ShaderResourceView> {
+    let pixels: Vec<u8> = [color; 16].into_iter().flatten().collect();
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 4,
+        Height: 4,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: 4 * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))? };
+    let mut view = None;
+    unsafe {
+        device.CreateShaderResourceView(
+            texture.as_ref().context("external texture")?,
+            None,
+            Some(&mut view),
+        )?;
+    }
+    view.context("external texture view")
 }
 
 fn create_target_texture(

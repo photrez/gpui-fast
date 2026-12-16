@@ -697,6 +697,7 @@ fn clip_primitive(primitive: &mut Primitive, viewports: Viewports) {
         Primitive::SubpixelSprite(p) => clip(&mut p.content_mask),
         Primitive::PolychromeSprite(p) => clip(&mut p.content_mask),
         Primitive::Surface(p) => clip(&mut p.content_mask),
+        Primitive::ExternalTexture(p) => clip(&mut p.content_mask),
     }
 }
 
@@ -752,10 +753,7 @@ fn repaint(
         size: region.size,
     };
     let (content, overlay) = crate::fast::layers::overlay::lift(content);
-    let has_paths = content
-        .paint_operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
+    let content_has_paths = has_paths(&content);
     let mut visible = painting.viewport.scale(scale_factor);
     visible.origin += to_content;
     let mut rendered_work = 0;
@@ -795,7 +793,7 @@ fn repaint(
         hovers,
         dependencies: painting.dependencies.union(&paint_dependencies),
         views,
-        has_paths,
+        has_paths: content_has_paths,
         overlay,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),
         a11y: painting.a11y.take(),
@@ -813,6 +811,18 @@ fn repaint(
         .stats
         .layer_frames_repainted += 1;
     insert_layer(window, &painting.id, translation, dirtied);
+}
+
+/// Whether a layer's content must be drawn into the frame rather than
+/// composited from tiles and an overlay: paths, whose antialiasing tiles
+/// cannot reproduce, and external textures, which tiles cannot hold.
+pub(crate) fn has_paths(content: &Scene) -> bool {
+    content.paint_operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PaintOperation::Primitive(Primitive::Path(_) | Primitive::ExternalTexture(_))
+        )
+    })
 }
 
 /// Ends the layers' part of the frame being drawn, before it becomes the

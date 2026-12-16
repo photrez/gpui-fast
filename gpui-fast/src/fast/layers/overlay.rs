@@ -58,20 +58,25 @@ fn rank(primitive: &Primitive) -> u8 {
         Primitive::SubpixelSprite(_) => 5,
         Primitive::PolychromeSprite(_) => 6,
         Primitive::Surface(_) => 7,
+        // Drawn through the polychrome pipeline, like a sprite.
+        Primitive::ExternalTexture(_) => 6,
     }
 }
 
 /// `operations`, as a scene recorded them (each primitive holding the draw
 /// order the scene gave it), split into the operations tiles are rasterized
-/// from and the overlay, in drawing order. `None` when they paint no path,
-/// and the tiles hold them all.
+/// from and the overlay, in drawing order. `None` when they paint no path or
+/// external texture, and the tiles hold them all.
 pub(crate) fn split(
     operations: &[PaintOperation],
 ) -> Option<(Vec<PaintOperation>, Vec<Primitive>)> {
-    let painted_path = operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
-    if !painted_path {
+    let painted_overlay = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PaintOperation::Primitive(Primitive::Path(_) | Primitive::ExternalTexture(_))
+        )
+    });
+    if !painted_overlay {
         return None;
     }
     // A lifted primitive cannot carry scope markers. Keep scoped paths in
@@ -101,9 +106,11 @@ pub(crate) fn split(
     let mut overlay = Vec::new();
     for ((_, _, ix), primitive) in sequence {
         let reach = reach(primitive);
-        if matches!(primitive, Primitive::Path(_))
-            || union.is_some_and(|union| union.intersects(&reach))
-                && reaches.iter().any(|earlier| earlier.intersects(&reach))
+        if matches!(
+            primitive,
+            Primitive::Path(_) | Primitive::ExternalTexture(_)
+        ) || union.is_some_and(|union| union.intersects(&reach))
+            && reaches.iter().any(|earlier| earlier.intersects(&reach))
         {
             in_overlay[ix] = true;
             union = Some(union.map_or(reach, |union| union.union(&reach)));

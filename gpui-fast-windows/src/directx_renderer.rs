@@ -67,6 +67,8 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    /// The generation of the device set these came from.
+    pub(crate) generation: u64,
     dxgi_device: Option<IDXGIDevice>,
     pub(crate) annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -135,6 +137,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -148,6 +151,7 @@ impl DirectXRendererDevices {
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            generation: directx_devices.generation,
             dxgi_device,
             annotation,
         })

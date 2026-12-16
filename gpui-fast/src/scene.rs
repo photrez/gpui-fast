@@ -6,8 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
-    Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Background, Bounds, ContentMask, Corners,
+    DevicePixels, Edges, GpuHandle, Hsla, Pixels, Point, Radians, ScaledPixels, Size, TileId,
+    bounds_tree::BoundsTree, point,
 };
 use std::{
     fmt::Debug,
@@ -22,6 +23,45 @@ pub type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
+
+/// The first texture index of app-owned external textures. Atlases allocate
+/// from 0, scroll-layer tiles start at
+/// [`LAYER_TILE_TEXTURE_BASE`](crate::LAYER_TILE_TEXTURE_BASE), and rounded
+/// clip groups start above them.
+pub const EXTERNAL_TEXTURE_BASE: u32 = 0xE000_0000;
+
+/// The slot in [`Scene::external_textures`] that `texture` names, if it is an
+/// external texture. Ranges from [`EXTERNAL_TEXTURE_BASE`] up to, but not
+/// including, the scroll-layer tile range are external.
+pub fn external_texture_slot(texture: AtlasTextureId) -> Option<usize> {
+    if texture.kind != AtlasTextureKind::Polychrome
+        || texture.index < EXTERNAL_TEXTURE_BASE
+        || texture.index >= crate::LAYER_TILE_TEXTURE_BASE
+    {
+        return None;
+    }
+    Some((texture.index - EXTERNAL_TEXTURE_BASE) as usize)
+}
+
+/// An app-owned GPU texture drawn into a rectangle of the scene. The texture
+/// handle is reference-counted, so a recorded primitive keeps it alive while
+/// the scene can still replay it.
+#[derive(Clone, Debug)]
+pub struct ExternalTexture {
+    /// The draw order the scene assigned.
+    pub order: DrawOrder,
+    /// The rectangle the texture is drawn into, in device pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The region the texture is clipped to.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The source texture's size in device pixels, which maps the drawn
+    /// rectangle onto the whole texture.
+    pub size: Size<DevicePixels>,
+    /// The platform texture object, e.g. a Direct3D shader resource view.
+    pub texture: GpuHandle,
+    /// The device generation the texture was made on.
+    pub generation: u64,
+}
 
 /// A boolean stored as a `u32` so that GPU-facing structs contain no
 /// compiler-inserted padding bytes, which would be undefined behavior to
@@ -51,6 +91,9 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    /// App-owned textures referenced by this scene's external texture
+    /// primitives, indexed by [`external_texture_slot`].
+    pub external_textures: Vec<ExternalTexture>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
     pub layers: crate::fast::layers::scene::SceneLayers,
@@ -71,6 +114,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.external_textures.clear();
         crate::fast::layers::scene::SceneLayers::clear(&mut self.layers);
     }
 
@@ -138,6 +182,35 @@ impl Scene {
             Primitive::Surface(surface) => {
                 surface.order = order;
                 self.surfaces.push(surface.clone());
+            }
+            Primitive::ExternalTexture(texture) => {
+                texture.order = order;
+                let slot = self.external_textures.len();
+                debug_assert!(
+                    slot < (crate::LAYER_TILE_TEXTURE_BASE - EXTERNAL_TEXTURE_BASE) as usize
+                );
+                self.polychrome_sprites.push(PolychromeSprite {
+                    order,
+                    pad: 0,
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds: texture.bounds,
+                    content_mask: texture.content_mask,
+                    corner_radii: Corners::default(),
+                    tile: AtlasTile {
+                        texture_id: AtlasTextureId {
+                            index: EXTERNAL_TEXTURE_BASE + slot as u32,
+                            kind: AtlasTextureKind::Polychrome,
+                        },
+                        tile_id: TileId(0),
+                        padding: 0,
+                        bounds: Bounds {
+                            origin: Point::default(),
+                            size: texture.size,
+                        },
+                    },
+                });
+                self.external_textures.push(texture.clone());
             }
         }
         self.paint_operations
@@ -229,6 +302,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    ExternalTexture(ExternalTexture),
 }
 
 #[expect(missing_docs)]
@@ -243,6 +317,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::ExternalTexture(texture) => &texture.bounds,
         }
     }
 
@@ -256,6 +331,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::ExternalTexture(texture) => &texture.content_mask,
         }
     }
 }
@@ -780,6 +856,12 @@ impl From<PaintSurface> for Primitive {
     }
 }
 
+impl From<ExternalTexture> for Primitive {
+    fn from(texture: ExternalTexture) -> Self {
+        Primitive::ExternalTexture(texture)
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs)]
 pub struct PathId(pub usize);
@@ -946,5 +1028,229 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EXTERNAL_TEXTURE_BASE, ExternalTexture, PaintOperation, Primitive, Scene,
+        external_texture_slot,
+    };
+    use crate::{
+        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, Corners, DevicePixels,
+        GpuHandle, PolychromeSprite, Quad, ScaledPixels, TileId, point, size,
+    };
+
+    fn bounds() -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(16.), ScaledPixels(16.)),
+        )
+    }
+
+    fn mask() -> ContentMask<ScaledPixels> {
+        ContentMask { bounds: bounds() }
+    }
+
+    fn external(generation: u64) -> ExternalTexture {
+        ExternalTexture {
+            order: 0,
+            bounds: bounds(),
+            content_mask: mask(),
+            size: size(DevicePixels(16), DevicePixels(16)),
+            texture: GpuHandle::new(0u32),
+            generation,
+        }
+    }
+
+    fn quad() -> Quad {
+        Quad {
+            bounds: bounds(),
+            content_mask: mask(),
+            ..Default::default()
+        }
+    }
+
+    fn layer_tile() -> PolychromeSprite {
+        PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: bounds(),
+            content_mask: mask(),
+            corner_radii: Corners::default(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: crate::LAYER_TILE_TEXTURE_BASE,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+        }
+    }
+
+    fn begin() -> crate::fast::rounded_clip::ClipOperation {
+        let radius = size(ScaledPixels(4.), ScaledPixels(4.));
+        crate::fast::rounded_clip::ClipOperation::Begin(crate::fast::rounded_clip::Shape {
+            bounds: bounds(),
+            radii: Corners {
+                top_left: radius,
+                top_right: radius,
+                bottom_right: radius,
+                bottom_left: radius,
+            },
+        })
+    }
+
+    #[test]
+    fn external_texture_slots_stop_before_layer_tiles() {
+        let at = |index| AtlasTextureId {
+            index,
+            kind: AtlasTextureKind::Polychrome,
+        };
+        assert_eq!(external_texture_slot(at(EXTERNAL_TEXTURE_BASE)), Some(0));
+        assert_eq!(
+            external_texture_slot(at(crate::LAYER_TILE_TEXTURE_BASE - 1)),
+            Some((crate::LAYER_TILE_TEXTURE_BASE - EXTERNAL_TEXTURE_BASE - 1) as usize)
+        );
+        for index in [
+            crate::LAYER_TILE_TEXTURE_BASE,
+            crate::LAYER_TILE_TEXTURE_BASE + 1,
+            0xF100_0000,
+        ] {
+            assert_eq!(external_texture_slot(at(index)), None, "index {index:#x}");
+        }
+        assert_eq!(external_texture_slot(at(EXTERNAL_TEXTURE_BASE - 1)), None);
+        assert_eq!(
+            external_texture_slot(AtlasTextureId {
+                index: EXTERNAL_TEXTURE_BASE,
+                kind: AtlasTextureKind::Monochrome,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn external_and_layer_tile_textures_coexist_in_one_scene() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(external(1));
+        scene.insert_primitive(layer_tile());
+        scene.finish();
+        let slots: Vec<_> = scene
+            .polychrome_sprites
+            .iter()
+            .map(|sprite| external_texture_slot(sprite.tile.texture_id))
+            .collect();
+        assert_eq!(slots, vec![Some(0), None]);
+        assert_eq!(scene.external_textures.len(), 1);
+    }
+
+    #[test]
+    fn external_texture_takes_a_nonzero_draw_order() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad());
+        scene.insert_primitive(external(1));
+        let quad_order = scene.quads[0].order;
+        assert!(quad_order > 0);
+        assert_eq!(scene.external_textures[0].order, quad_order + 1);
+        assert_eq!(scene.polychrome_sprites[0].order, quad_order + 1);
+    }
+
+    #[test]
+    fn external_texture_order_survives_rounded_clip_compile() {
+        let mut scene = Scene::default();
+        crate::fast::rounded_clip::record(&mut scene, begin());
+        scene.insert_primitive(quad());
+        scene.insert_primitive(external(1));
+        crate::fast::rounded_clip::record(
+            &mut scene,
+            crate::fast::rounded_clip::ClipOperation::End,
+        );
+        scene.finish();
+        let content = scene
+            .layers
+            .frames
+            .iter()
+            .find_map(|frame| frame.content.scene())
+            .expect("rounded clip content");
+        assert_eq!(content.external_textures.len(), 1);
+        assert_eq!(
+            content.external_textures[0].order,
+            content.quads[0].order + 1
+        );
+        assert!(scene.paint_operations.iter().any(|operation| matches!(
+            operation,
+            PaintOperation::Primitive(Primitive::ExternalTexture(_))
+        )));
+    }
+
+    #[test]
+    fn external_texture_order_survives_scene_replay() {
+        let mut source = Scene::default();
+        source.insert_primitive(quad());
+        source.insert_primitive(external(1));
+        let mut replayed = Scene::default();
+        replayed.replay(0..source.len(), &source);
+        assert_eq!(replayed.external_textures.len(), 1);
+        assert_eq!(
+            replayed.external_textures[0].order,
+            replayed.quads[0].order + 1
+        );
+    }
+
+    #[test]
+    fn external_texture_order_survives_balanced_replay() {
+        let mut source = Scene::default();
+        source.insert_primitive(quad());
+        source.push_layer(bounds());
+        source.insert_primitive(external(1));
+        let range = 2..3;
+        source.pop_layer();
+
+        let mut replayed = Scene::default();
+        replayed.insert_primitive(quad());
+        replayed
+            .replay_balanced(range, &source)
+            .expect("balanced replay");
+        assert_eq!(replayed.external_textures.len(), 1);
+        assert_eq!(
+            replayed.external_textures[0].order,
+            replayed.quads[0].order + 1
+        );
+    }
+
+    #[test]
+    fn external_textures_lift_into_the_layer_overlay() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad());
+        scene.insert_primitive(external(1));
+        let (tiles, overlay) = crate::fast::layers::overlay::split(&scene.paint_operations)
+            .expect("an external texture needs the overlay");
+        assert!(tiles.iter().all(|operation| !matches!(
+            operation,
+            PaintOperation::Primitive(Primitive::ExternalTexture(_))
+        )));
+        assert!(
+            overlay
+                .iter()
+                .any(|primitive| matches!(primitive, Primitive::ExternalTexture(_)))
+        );
+    }
+
+    #[test]
+    fn rounded_clip_with_external_texture_keeps_the_retained_scene() {
+        let mut scene = Scene::default();
+        crate::fast::rounded_clip::record(&mut scene, begin());
+        scene.insert_primitive(external(1));
+        crate::fast::rounded_clip::record(
+            &mut scene,
+            crate::fast::rounded_clip::ClipOperation::End,
+        );
+        assert!(crate::fast::layers::overlay::split(&scene.paint_operations).is_none());
+        assert!(crate::fast::layers::paint::has_paths(&scene));
     }
 }

@@ -70,6 +70,7 @@ use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
+    any::Any,
     ffi::OsString,
     fmt::{self, Debug},
     ops::Range,
@@ -1251,6 +1252,52 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// An owned, reference-counted native GPU object, such as a shader resource
+/// view. The renderer downcasts it to the platform's own type.
+#[derive(Clone)]
+pub struct GpuHandle(Rc<dyn Any>);
+
+impl GpuHandle {
+    /// Wraps `value`, keeping it alive while any clone of this handle lives.
+    pub fn new(value: impl Any) -> Self {
+        Self(Rc::new(value))
+    }
+
+    /// The wrapped value, if it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl fmt::Debug for GpuHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GpuHandle")
+    }
+}
+
+/// The GPU device a window draws with, and the generation of the device set
+/// it belongs to.
+#[derive(Clone, Debug)]
+pub struct GpuDevice {
+    /// The platform's device object.
+    pub native: GpuHandle,
+    /// Bumped whenever the platform recreates its device set, so textures
+    /// from an earlier set can be recognized and skipped.
+    pub generation: u64,
+}
+
+impl GpuDevice {
+    /// A device handle for `native` at `generation`.
+    pub fn new(native: GpuHandle, generation: u64) -> Self {
+        Self { native, generation }
+    }
+
+    /// The wrapped platform device, if it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.native.downcast_ref()
+    }
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1336,6 +1383,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// The GPU device this window draws with, if the platform exposes one.
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        None
+    }
     fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
         crate::fast::composition::draw_uncomposed(self, scene)
     }
@@ -3598,6 +3649,7 @@ mod image_tests {
     use std::sync::Arc;
 
     #[test]
+    #[ignore = "the local fork omits upstream test assets"]
     fn test_image_to_image_data_applies_exif_orientation() {
         let image = Image::from_bytes(
             ImageFormat::Jpeg,
