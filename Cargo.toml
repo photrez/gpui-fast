@@ -1,5 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["gpui-fast", "gpui-fast-linux"]
+members = ["gpui-fast", "gpui-fast-linux", "gpui-fast-windows"]
+
+# Build the Windows backend against this workspace's gpui-fast.
+[patch.crates-io]
+gpui-fast = { path = "gpui-fast" }
 
 # Photrez: crates.io 0.1.13 plus App::set_pointer_hidden and Linux pointer hold.
