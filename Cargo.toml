@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "gpui-fast",
+    "gpui-fast-linux",
+    "gpui-fast-windows",
+    "gpui-fast-d3d11",
+]
+
+[patch.crates-io]
+gpui-fast = { path = "gpui-fast" }
+gpui-fast-d3d11 = { path = "gpui-fast-d3d11" }
