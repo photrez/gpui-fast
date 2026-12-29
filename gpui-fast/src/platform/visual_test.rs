@@ -198,6 +198,10 @@ impl Platform for VisualTestPlatform {
         self.platform.hide_cursor_until_mouse_moves();
     }
 
+    fn set_pointer_hidden(&self, hidden: bool) {
+        self.platform.set_pointer_hidden(hidden);
+    }
+
     fn is_cursor_visible(&self) -> bool {
         self.platform.is_cursor_visible()
     }

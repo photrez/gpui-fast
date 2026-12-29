@@ -107,9 +107,11 @@ pub fn release_lost_device(session: &D3D11Session, renderer: &mut D3D11Renderer)
         &new.adapter,
     );
     renderer.fast_partial = crate::fast::partial::Partial::for_adapter(&new.adapter);
-    renderer
-        .atlas
-        .handle_device_lost(&new.device, &new.device_context);
+    renderer.atlas.handle_device_lost_with_generation(
+        &new.device,
+        &new.device_context,
+        new.generation,
+    );
     let moved = move_pipelines(session, renderer);
     if let Some(lost) = renderer.devices.take() {
         unsafe {

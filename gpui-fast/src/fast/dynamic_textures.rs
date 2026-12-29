@@ -34,8 +34,8 @@ use std::{
 use crate::fast::layers::{Layer, scene::LAYER_TILE_TEXTURE_BASE};
 use crate::scene::{PaintOperation, Primitive};
 use crate::{
-    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, GlobalElementId, Pixels,
-    PolychromeSprite, Scene, TileId, Window, point,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, GlobalElementId, GpuHandle,
+    Pixels, PolychromeSprite, Scene, TileId, Window, point,
 };
 
 /// Bytes per pixel of a dynamic texture: BGRA8, matching the scene's
@@ -150,6 +150,28 @@ pub trait DynamicTexturePlatform: Send + Sync {
 
     /// Releases the texture allocated for `id`.
     fn remove_texture(&self, id: DynamicTextureId);
+
+    /// Registers an app-owned GPU texture handle under `id` for `generation`.
+    fn register_gpu_texture(
+        &self,
+        _id: DynamicTextureId,
+        _size: crate::Size<DevicePixels>,
+        _texture: &dyn std::any::Any,
+        _generation: u64,
+    ) -> Result<()> {
+        anyhow::bail!("GPU dynamic textures are not supported on this platform")
+    }
+
+    /// Replaces the app-owned GPU texture handle bound to `id` for `generation`.
+    fn update_gpu_texture(
+        &self,
+        _id: DynamicTextureId,
+        _size: crate::Size<DevicePixels>,
+        _texture: &dyn std::any::Any,
+        _generation: u64,
+    ) -> Result<()> {
+        anyhow::bail!("GPU dynamic textures are not supported on this platform")
+    }
 }
 
 static PLATFORM: parking_lot::RwLock<Option<Arc<dyn DynamicTexturePlatform>>> =
@@ -211,6 +233,7 @@ struct TextureState {
 enum TextureSource {
     Upload,
     Gpu,
+    ExternalGpu,
 }
 
 fn live_textures() -> parking_lot::MappedMutexGuard<'static, HashMap<DynamicTextureId, TextureState>>
@@ -333,6 +356,51 @@ pub(crate) fn update(
     Ok(())
 }
 
+/// Registers an app-owned GPU texture handle with the active upload platform.
+pub(crate) fn create_external_gpu(
+    size: crate::Size<DevicePixels>,
+    texture: &GpuHandle,
+    generation: u64,
+) -> Result<DynamicTexture> {
+    anyhow::ensure!(
+        size.width.0 > 0 && size.height.0 > 0,
+        "dynamic texture dimensions must be positive"
+    );
+    let backend = platform()?;
+    allocate(size, TextureSource::ExternalGpu, |id| {
+        backend.register_gpu_texture(id, size, texture.as_any(), generation)
+    })
+}
+
+/// Replaces an app-owned GPU texture handle and advances its painted version.
+pub(crate) fn update_external_gpu(
+    texture: DynamicTexture,
+    size: crate::Size<DevicePixels>,
+    native: &GpuHandle,
+    generation: u64,
+) -> Result<()> {
+    anyhow::ensure!(
+        size.width.0 > 0 && size.height.0 > 0,
+        "dynamic texture dimensions must be positive"
+    );
+    let state = live_textures()
+        .get(&texture.id)
+        .copied()
+        .context("unknown dynamic texture")?;
+    anyhow::ensure!(
+        state.source == TextureSource::ExternalGpu,
+        "only external GPU dynamic textures accept a native handle update"
+    );
+    platform()?
+        .update_gpu_texture(texture.id, size, native.as_any(), generation)
+        .with_context(|| format!("failed to update GPU dynamic texture {texture:?}"))?;
+    if let Some(state) = live_textures().get_mut(&texture.id) {
+        state.size = size;
+        state.version = state.version.wrapping_add(1).max(1);
+    }
+    Ok(())
+}
+
 /// Records that a GPU producer wrote new contents into `texture`: the version
 /// the next paint carries advances, as an update's does.
 pub(crate) fn mark_written(texture: DynamicTexture) -> Result<()> {
@@ -387,8 +455,12 @@ pub(crate) fn paint(
 /// Releases a mutable texture and its GPU memory.
 pub(crate) fn remove(texture: DynamicTexture) {
     let state = live_textures().remove(&texture.id);
-    if state.is_some_and(|state| state.source == TextureSource::Upload)
-        && let Ok(backend) = platform()
+    if state.is_some_and(|state| {
+        matches!(
+            state.source,
+            TextureSource::Upload | TextureSource::ExternalGpu
+        )
+    }) && let Ok(backend) = platform()
     {
         backend.remove_texture(texture.id);
     }
@@ -498,6 +570,29 @@ impl Window {
         update(texture, bounds, bytes, bytes_per_row)?;
         self.refresh();
         Ok(())
+    }
+
+    /// Registers an app-owned GPU texture handle for `generation` so it can be
+    /// painted with [`Window::paint_dynamic_texture`].
+    pub fn create_gpu_dynamic_texture(
+        &mut self,
+        size: crate::Size<DevicePixels>,
+        texture: GpuHandle,
+        generation: u64,
+    ) -> Result<DynamicTexture> {
+        create_external_gpu(size, &texture, generation)
+    }
+
+    /// Replaces the app-owned GPU texture handle bound to `texture` and advances
+    /// its version so cached layers and partial draws refresh.
+    pub fn update_gpu_dynamic_texture(
+        &mut self,
+        texture: DynamicTexture,
+        size: crate::Size<DevicePixels>,
+        native: GpuHandle,
+        generation: u64,
+    ) -> Result<()> {
+        update_external_gpu(texture, size, &native, generation)
     }
 
     /// Records that a GPU producer wrote new contents into `texture`.
@@ -633,11 +728,12 @@ fn pack_rows(bytes: &[u8], stride: usize, row_bytes: usize, height: usize) -> Co
 mod tests {
     use super::{
         BYTES_PER_PIXEL, DYNAMIC_INDEX_BASE, DynamicTexture, DynamicTextureId,
-        DynamicTexturePlatform, create, live_size, mark_written, pack_rows, painted_version,
-        remove, set_dynamic_texture_platform, update, validate_region,
+        DynamicTexturePlatform, create, create_external_gpu, live_size, mark_written, pack_rows,
+        painted_version, remove, set_dynamic_texture_platform, update, update_external_gpu,
+        validate_region,
     };
     use crate::{
-        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, DevicePixels,
+        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, DevicePixels, GpuHandle,
         PolychromeSprite, ScaledPixels, Scene, TileId, point, size,
     };
     use anyhow::Result;
@@ -657,6 +753,8 @@ mod tests {
         created: parking_lot::Mutex<Vec<(DynamicTextureId, crate::Size<DevicePixels>, usize)>>,
         updated: parking_lot::Mutex<Vec<(DynamicTextureId, Bounds<DevicePixels>, usize)>>,
         removed: parking_lot::Mutex<Vec<DynamicTextureId>>,
+        gpu_registered: parking_lot::Mutex<Vec<(DynamicTextureId, crate::Size<DevicePixels>, u64)>>,
+        gpu_updated: parking_lot::Mutex<Vec<(DynamicTextureId, crate::Size<DevicePixels>, u64)>>,
         last_bytes_ptr: AtomicUsize,
         fail_updates: AtomicBool,
     }
@@ -692,6 +790,30 @@ mod tests {
         fn remove_texture(&self, id: DynamicTextureId) {
             self.removed.lock().push(id);
         }
+
+        fn register_gpu_texture(
+            &self,
+            id: DynamicTextureId,
+            size: crate::Size<DevicePixels>,
+            texture: &dyn std::any::Any,
+            generation: u64,
+        ) -> Result<()> {
+            anyhow::ensure!(texture.is::<u32>(), "expected mock native handle");
+            self.gpu_registered.lock().push((id, size, generation));
+            Ok(())
+        }
+
+        fn update_gpu_texture(
+            &self,
+            id: DynamicTextureId,
+            size: crate::Size<DevicePixels>,
+            texture: &dyn std::any::Any,
+            generation: u64,
+        ) -> Result<()> {
+            anyhow::ensure!(texture.is::<u32>(), "expected mock native handle");
+            self.gpu_updated.lock().push((id, size, generation));
+            Ok(())
+        }
     }
 
     /// Serializes the tests that share the process-wide backend.
@@ -705,6 +827,8 @@ mod tests {
                 created: parking_lot::Mutex::new(Vec::new()),
                 updated: parking_lot::Mutex::new(Vec::new()),
                 removed: parking_lot::Mutex::new(Vec::new()),
+                gpu_registered: parking_lot::Mutex::new(Vec::new()),
+                gpu_updated: parking_lot::Mutex::new(Vec::new()),
                 last_bytes_ptr: AtomicUsize::new(0),
                 fail_updates: AtomicBool::new(false),
             });
@@ -1136,5 +1260,53 @@ mod tests {
         assert_eq!(&*repacked, &[1, 2, 3, 4, 5, 6, 7, 8]);
 
         remove(texture);
+    }
+
+    #[test]
+    fn external_gpu_dynamic_texture_lifecycle_updates_size_and_version() {
+        let (_lock, mock) = fresh_mock();
+        mock.gpu_registered.lock().clear();
+        mock.gpu_updated.lock().clear();
+
+        let texture = create_external_gpu(size_of(16, 12), &GpuHandle::new(1u32), 3)
+            .expect("register external gpu texture");
+        assert_eq!(live_size(texture.id).expect("live size"), size_of(16, 12));
+        assert_eq!(
+            mock.gpu_registered.lock().as_slice(),
+            &[(texture.id, size_of(16, 12), 3)]
+        );
+
+        let version_before = painted_version(texture.id);
+        update_external_gpu(texture, size_of(32, 24), &GpuHandle::new(2u32), 4)
+            .expect("update external gpu texture");
+        assert_eq!(
+            live_size(texture.id).expect("updated size"),
+            size_of(32, 24)
+        );
+        assert_ne!(painted_version(texture.id), version_before);
+        assert_eq!(
+            mock.gpu_updated.lock().as_slice(),
+            &[(texture.id, size_of(32, 24), 4)]
+        );
+
+        assert!(
+            update(texture, bounds_at((0, 0), 4, 4), &packed_bytes(4, 4), 16).is_err(),
+            "CPU uploads must be refused for external GPU textures"
+        );
+
+        remove(texture);
+        assert!(mock.removed.lock().contains(&texture.id));
+        assert!(live_size(texture.id).is_err());
+    }
+
+    #[crate::test]
+    fn app_set_pointer_hidden_toggles_flag(cx: &mut crate::TestAppContext) {
+        cx.update(|cx| {
+            assert!(!cx.pointer_hidden());
+            cx.set_pointer_hidden(true);
+            assert!(cx.pointer_hidden());
+            cx.set_pointer_hidden(false);
+            assert!(!cx.pointer_hidden());
+        });
     }
 }

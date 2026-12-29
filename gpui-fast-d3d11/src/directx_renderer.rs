@@ -128,6 +128,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) generation: u64,
     pub(crate) device_context1: Option<ID3D11DeviceContext1>,
     pub(crate) dxgi_device: Option<IDXGIDevice>,
     pub(crate) annotation: Option<ID3DUserDefinedAnnotation>,
@@ -197,6 +198,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            generation,
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -211,6 +213,7 @@ impl DirectXRendererDevices {
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            generation: *generation,
             device_context1,
             dxgi_device,
             annotation,
@@ -263,8 +266,16 @@ impl D3D11Renderer {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
-        crate::fast::dynamic_textures::init(&devices.device, &devices.device_context);
+        let atlas = Arc::new(DirectXAtlas::with_generation(
+            &devices.device,
+            &devices.device_context,
+            devices.generation,
+        ));
+        crate::fast::dynamic_textures::init(
+            &devices.device,
+            &devices.device_context,
+            devices.generation,
+        );
         crate::fast::frame::set_font_params(font_rendering_params);
 
         let resources =
@@ -471,8 +482,11 @@ impl D3D11Renderer {
 
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
-        self.atlas
-            .handle_device_lost(&devices.device, &devices.device_context);
+        self.atlas.handle_device_lost_with_generation(
+            &devices.device,
+            &devices.device_context,
+            devices.generation,
+        );
 
         unsafe {
             devices.device_context.OMSetRenderTargets(
@@ -488,6 +502,12 @@ impl D3D11Renderer {
         crate::fast::composition::recreate(self)?;
         self.skip_draws = true;
         Ok(())
+    }
+
+    /// Returns the active D3D11 device and its monotonic generation counter.
+    pub fn gpu_device(&self) -> Option<(ID3D11Device, u64)> {
+        let devices = self.devices.as_ref()?;
+        Some((devices.device.clone(), devices.generation))
     }
 
     /// Renders and presents a scene unless drawing is paused after device recovery.

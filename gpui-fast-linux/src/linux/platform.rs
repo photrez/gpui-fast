@@ -1063,6 +1063,10 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().hide_cursor_until_mouse_moves()
     }
 
+    fn set_pointer_hidden(&self, hidden: bool) {
+        self.connection.borrow().set_pointer_hidden(hidden)
+    }
+
     fn is_cursor_visible(&self) -> bool {
         self.connection.borrow().is_cursor_visible()
     }

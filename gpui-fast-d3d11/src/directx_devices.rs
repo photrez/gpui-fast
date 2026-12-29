@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -35,12 +36,20 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
         .context("Failed to recover from lost DirectX device after multiple attempts")
 }
 
+/// Monotonic device set generation; advances on every recreated device.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub(crate) struct DirectXDevices {
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) generation: u64,
 }
 
 impl DirectXDevices {
@@ -68,6 +77,7 @@ impl DirectXDevices {
             dxgi_factory,
             device,
             device_context,
+            generation: next_generation(),
         })
     }
 }
@@ -190,5 +200,26 @@ fn get_device(
         Err(anyhow::anyhow!(
             "Required feature StructuredBuffer is not supported by GPU/driver"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DirectXDevices, next_generation};
+
+    #[test]
+    fn device_generations_are_monotonic() {
+        let first = next_generation();
+        let second = next_generation();
+        assert!(second > first, "{second} after {first}");
+    }
+
+    #[test]
+    fn recreated_devices_get_a_newer_generation() {
+        let (Ok(first), Ok(second)) = (DirectXDevices::new(), DirectXDevices::new()) else {
+            eprintln!("skipped: no Direct3D 11 device");
+            return;
+        };
+        assert!(second.generation > first.generation);
     }
 }

@@ -233,6 +233,7 @@ pub(crate) struct X11ClientState {
     pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
+    app_pointer_hidden: bool,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
 
@@ -549,6 +550,7 @@ impl X11Connection {
                 cursor_styles: FxHashMap::default(),
                 cursor_cache: FxHashMap::default(),
                 cursor_hidden_window: None,
+                app_pointer_hidden: false,
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
@@ -1094,7 +1096,7 @@ impl X11Client {
                     compose_state.reset();
                 }
                 state.pre_edit_text.take();
-                state.restore_cursor_after_hide();
+                state.after_pointer_motion_hide_logic();
                 drop(state);
                 self.reset_ime();
                 window.handle_ime_delete();
@@ -1368,7 +1370,7 @@ impl X11Client {
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
                 let mut state = self.0.borrow_mut();
-                state.restore_cursor_after_hide();
+                state.after_pointer_motion_hide_logic();
                 if window.is_blocked() {
                     // We want to set the cursor to the default arrow
                     // when the window is blocked
@@ -1441,7 +1443,7 @@ impl X11Client {
                 state.mouse_focused_window = Some(
                     crate::fast::composition::x11::pointer_window_id(event.event),
                 );
-                state.restore_cursor_after_hide();
+                state.after_pointer_motion_hide_logic();
             }
             Event::XinputLeave(event) if crate::fast::x11_pointer_exit::is_exit(self, &event) => {
                 let mut state = self.0.borrow_mut();
@@ -1813,7 +1815,7 @@ impl X11Client {
         state.cursor_styles.insert(focused_window, style);
 
         // Don't clobber the invisible cursor; restore reads back from `cursor_styles`.
-        if state.cursor_hidden_window == Some(focused_window) {
+        if state.app_pointer_hidden || state.cursor_hidden_window == Some(focused_window) {
             return;
         }
 
@@ -1839,8 +1841,12 @@ impl X11Client {
         self.0.borrow_mut().hide_cursor_until_mouse_moves();
     }
 
+    pub(crate) fn set_pointer_hidden(&self, hidden: bool) {
+        self.0.borrow_mut().set_app_pointer_hidden(hidden);
+    }
+
     pub(crate) fn is_cursor_visible(&self) -> bool {
-        self.0.borrow().cursor_hidden_window.is_none()
+        !self.0.borrow().app_pointer_hidden && self.0.borrow().cursor_hidden_window.is_none()
     }
 
     pub(crate) fn open_uri(&self, uri: &str) {
@@ -2222,6 +2228,69 @@ impl X11ClientState {
         .log_err();
         self.xcb_connection.flush().log_err();
         self.cursor_hidden_window = Some(focused_window);
+    }
+
+    fn blank_pointer_for_app(&mut self) {
+        let Some(focused_window) = self.mouse_focused_window else {
+            return;
+        };
+        let Some(invisible_cursor) = self.get_or_create_invisible_cursor() else {
+            return;
+        };
+        check_reply(
+            || "Failed to hide cursor",
+            self.xcb_connection.change_window_attributes(
+                focused_window,
+                &ChangeWindowAttributesAux {
+                    cursor: Some(invisible_cursor),
+                    ..Default::default()
+                },
+            ),
+        )
+        .log_err();
+        self.xcb_connection.flush().log_err();
+    }
+
+    fn after_pointer_motion_hide_logic(&mut self) {
+        if self.app_pointer_hidden {
+            self.blank_pointer_for_app();
+            return;
+        }
+        self.restore_cursor_after_hide();
+    }
+
+    fn set_app_pointer_hidden(&mut self, hidden: bool) {
+        if self.app_pointer_hidden == hidden {
+            return;
+        }
+        self.app_pointer_hidden = hidden;
+        if hidden {
+            self.blank_pointer_for_app();
+        } else if self.cursor_hidden_window.is_none() {
+            let Some(focused_window) = self.mouse_focused_window else {
+                return;
+            };
+            let style = self
+                .cursor_styles
+                .get(&focused_window)
+                .copied()
+                .unwrap_or(CursorStyle::Arrow);
+            let Some(cursor) = self.get_cursor_icon(style) else {
+                return;
+            };
+            check_reply(
+                || "Failed to restore cursor",
+                self.xcb_connection.change_window_attributes(
+                    focused_window,
+                    &ChangeWindowAttributesAux {
+                        cursor: Some(cursor),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .log_err();
+            self.xcb_connection.flush().log_err();
+        }
     }
 
     fn restore_cursor_after_hide(&mut self) {

@@ -1150,6 +1150,19 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().gpu_specs().log_err()
     }
 
+    fn gpu_device(&self) -> Option<gpui::GpuDevice> {
+        #[cfg(feature = "d3d11")]
+        {
+            let renderer = self.state.renderer.borrow();
+            let (device, generation) = renderer.gpu_device()?;
+            Some(gpui::GpuDevice::new(gpui::GpuHandle::new(device), generation))
+        }
+        #[cfg(not(feature = "d3d11"))]
+        {
+            None
+        }
+    }
+
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let scale_factor = self.state.scale_factor.get();
         let caret_position = POINT {

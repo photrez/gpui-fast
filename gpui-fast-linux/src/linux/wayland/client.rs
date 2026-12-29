@@ -415,6 +415,7 @@ pub(crate) struct WaylandClientState {
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
+    app_pointer_hidden: bool,
     clipboard: Clipboard,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
@@ -850,6 +851,51 @@ impl WaylandClientState {
         self.cursor_hidden_window = Some(focused_window);
     }
 
+    fn blank_pointer_for_app(&mut self) {
+        let Some(wl_pointer) = self.wl_pointer.clone() else {
+            return;
+        };
+        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+        wl_pointer.set_cursor(serial.as_raw(), None, 0, 0);
+    }
+
+    fn after_pointer_motion_hide_logic(&mut self) {
+        if self.app_pointer_hidden {
+            self.blank_pointer_for_app();
+            return;
+        }
+        self.restore_cursor_after_hide();
+    }
+
+    fn set_app_pointer_hidden(&mut self, hidden: bool) {
+        if self.app_pointer_hidden == hidden {
+            return;
+        }
+        self.app_pointer_hidden = hidden;
+        if hidden {
+            self.blank_pointer_for_app();
+        } else if self.cursor_hidden_window.is_none() {
+            let Some(style) = self.cursor_style else {
+                return;
+            };
+            let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+            if let Some(cursor_shape_device) = &self.cursor_shape_device {
+                cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
+            } else if let Some(focused_window) = self.mouse_focused_window.clone() {
+                let Some(wl_pointer) = self.wl_pointer.clone() else {
+                    return;
+                };
+                let scale = focused_window.primary_output_scale();
+                self.cursor.set_icon(
+                    &wl_pointer,
+                    serial.as_raw(),
+                    cursor_style_to_icon_names(style),
+                    scale,
+                );
+            }
+        }
+    }
+
     fn restore_cursor_after_hide(&mut self) {
         if self.cursor_hidden_window.take().is_none() {
             return;
@@ -1142,6 +1188,7 @@ impl WaylandConnection {
             enter_token: None,
             cursor_style: None,
             cursor_hidden_window: None,
+            app_pointer_hidden: false,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
@@ -1375,7 +1422,7 @@ impl WaylandConnection {
         state.cursor_style = Some(style);
 
         // Don't clobber the invisible cursor; restore reads back from `cursor_style`.
-        if state.cursor_hidden_window.is_some() {
+        if state.cursor_hidden_window.is_some() || state.app_pointer_hidden {
             return;
         }
 
@@ -1402,8 +1449,12 @@ impl WaylandConnection {
         self.0.borrow_mut().hide_cursor_until_mouse_moves();
     }
 
+    pub(crate) fn set_pointer_hidden(&self, hidden: bool) {
+        self.0.borrow_mut().set_app_pointer_hidden(hidden);
+    }
+
     pub(crate) fn is_cursor_visible(&self) -> bool {
-        self.0.borrow().cursor_hidden_window.is_none()
+        !self.0.borrow().app_pointer_hidden && self.0.borrow().cursor_hidden_window.is_none()
     }
 
     pub(crate) fn open_uri(&self, uri: &str) {
@@ -2085,7 +2136,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
-                state.restore_cursor_after_hide();
+                state.after_pointer_motion_hide_logic();
 
                 if let Some(window) = keyboard_focused_window {
                     if let Some(ref mut compose) = state.compose_state {
@@ -2461,8 +2512,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.mouse_focused_window = Some(window.clone());
 
                     state.enter_token = None;
-                    state.restore_cursor_after_hide();
-                    if let Some(style) = state.cursor_style {
+                    state.after_pointer_motion_hide_logic();
+                    if !state.app_pointer_hidden
+                        && let Some(style) = state.cursor_style
+                    {
                         if let Some(cursor_shape_device) = &state.cursor_shape_device {
                             cursor_shape_device.set_shape(serial, to_shape(style));
                         } else {
@@ -2517,7 +2570,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     None,
                     point(px(surface_x as f32), px(surface_y as f32)),
                 ));
-                state.restore_cursor_after_hide();
+                state.after_pointer_motion_hide_logic();
 
                 if let Some(window) = state.mouse_focused_window.clone() {
                     if window.is_blocked() {

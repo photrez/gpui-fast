@@ -162,6 +162,10 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.hide_cursor_until_mouse_moves(), headless => ())
     }
 
+    pub(crate) fn set_pointer_hidden(&self, hidden: bool) {
+        dispatch!(self, connection => connection.set_pointer_hidden(hidden), headless => ())
+    }
+
     pub(crate) fn is_cursor_visible(&self) -> bool {
         dispatch!(self, connection => connection.is_cursor_visible(), headless => true)
     }

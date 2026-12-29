@@ -1061,6 +1061,7 @@ pub struct App {
     pub(crate) window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
+    pub(crate) pointer_hidden: Cell<bool>,
     pub(crate) reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
@@ -1182,6 +1183,7 @@ impl App {
                 quit_mode: QuitMode::default(),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
+                pointer_hidden: Cell::new(false),
                 reduce_motion: false,
                 synced_animation_epoch,
                 power_mode,
@@ -2118,6 +2120,21 @@ impl App {
     /// when the platform cannot determine it.
     pub fn power_mode(&self) -> PowerMode {
         self.power_mode
+    }
+
+    /// Whether the app currently holds the platform pointer hidden.
+    pub fn pointer_hidden(&self) -> bool {
+        self.pointer_hidden.get()
+    }
+
+    /// Hold the platform pointer hidden while `hidden` is true.
+    pub fn set_pointer_hidden(&self, hidden: bool) {
+        let was_hidden = self.pointer_hidden.replace(hidden);
+        if hidden {
+            self.platform.set_pointer_hidden(true);
+        } else if was_hidden {
+            self.platform.set_pointer_hidden(false);
+        }
     }
 
     /// Writes data to the platform clipboard.

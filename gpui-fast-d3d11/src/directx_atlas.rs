@@ -1,6 +1,7 @@
 // Modified by Longbridge for gpui-fast.
 use etagere::AtlasAllocator;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -37,6 +38,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 pub(crate) struct DirectXAtlas {
     pub(crate) state: Mutex<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
+    generation: AtomicU64,
 }
 
 pub(crate) struct DirectXAtlasTextures {
@@ -63,7 +65,16 @@ pub(crate) struct DirectXAtlasTexture {
 }
 
 impl DirectXAtlas {
+    #[cfg(test)]
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
+        Self::with_generation(device, device_context, 0)
+    }
+
+    pub(crate) fn with_generation(
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        generation: u64,
+    ) -> Self {
         let state = AtlasState::new(DirectXAtlasTextures {
             device: device.clone(),
             device_context: device_context.clone(),
@@ -78,6 +89,7 @@ impl DirectXAtlas {
         DirectXAtlas {
             state: Mutex::new(state),
             glyphs_invalidated,
+            generation: AtomicU64::new(generation),
         }
     }
 
@@ -89,22 +101,35 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-        // Dynamic textures never live in the atlas: their ids only name a
-        // texture the core's dynamic texture backend allocated.
-        if let Some(view) = crate::fast::dynamic_textures::view(id) {
-            return Some(view);
+        // Dynamic textures never live in the atlas; skip stale generations cleanly.
+        if gpui::DynamicTextureId::from_atlas_texture_id(id).is_some() {
+            return crate::fast::dynamic_textures::view_for_generation(
+                id,
+                self.generation.load(Ordering::Acquire),
+            );
         }
         let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn handle_device_lost(
         &self,
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        crate::fast::dynamic_textures::handle_device_lost(device, device_context);
+        self.handle_device_lost_with_generation(device, device_context, 0);
+    }
+
+    pub(crate) fn handle_device_lost_with_generation(
+        &self,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        generation: u64,
+    ) {
+        self.generation.store(generation, Ordering::Release);
+        crate::fast::dynamic_textures::handle_device_lost(device, device_context, generation);
         self.state.lock().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();

@@ -1209,6 +1209,7 @@ mod tests {
             adapter: adapter.cast()?,
             device,
             device_context,
+            generation: 1,
         };
         let mut renderer = crate::D3D11Renderer::new_offscreen(
             &devices,

@@ -720,6 +720,8 @@ impl Platform for TestPlatform {
 
     fn hide_cursor_until_mouse_moves(&self) {}
 
+    fn set_pointer_hidden(&self, _hidden: bool) {}
+
     fn is_cursor_visible(&self) -> bool {
         true
     }

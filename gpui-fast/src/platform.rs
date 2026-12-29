@@ -53,6 +53,7 @@ use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
+    any::Any,
     ffi::OsString,
     fmt::{self, Debug},
     ops::Range,
@@ -69,6 +70,48 @@ use uuid::Uuid;
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
+
+/// Owned, reference-counted native GPU object downcast by the active renderer.
+#[derive(Clone)]
+pub struct GpuHandle(Rc<dyn Any>);
+
+impl GpuHandle {
+    /// Wrap a platform-native GPU handle.
+    pub fn new<T: 'static>(value: T) -> Self {
+        Self(Rc::new(value))
+    }
+
+    /// Borrow the underlying native GPU handle if its type matches `T`.
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+
+    pub(crate) fn as_any(&self) -> &dyn Any {
+        self.0.as_ref()
+    }
+}
+
+impl Debug for GpuHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuHandle").finish_non_exhaustive()
+    }
+}
+
+/// Native GPU device and monotonic generation counter exposed by a window.
+#[derive(Clone, Debug)]
+pub struct GpuDevice {
+    /// Platform-native GPU device handle (for example `ID3D11Device` on Windows).
+    pub native: GpuHandle,
+    /// Monotonic generation that advances after device-loss recovery.
+    pub generation: u64,
+}
+
+impl GpuDevice {
+    /// Construct a device snapshot for `generation`.
+    pub fn new(native: GpuHandle, generation: u64) -> Self {
+        Self { native, generation }
+    }
+}
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -574,6 +617,15 @@ pub trait Platform: 'static {
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.
     fn hide_cursor_until_mouse_moves(&self);
+
+    /// Hold the platform pointer hidden while `hidden` is true for app-painted cursors.
+    fn set_pointer_hidden(&self, hidden: bool) {
+        if hidden {
+            self.hide_cursor_until_mouse_moves();
+        } else if !self.is_cursor_visible() {
+            self.set_cursor_style(CursorStyle::Arrow);
+        }
+    }
 
     /// Returns whether the mouse cursor is currently visible.
     fn is_cursor_visible(&self) -> bool;
@@ -1432,6 +1484,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
