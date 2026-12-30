@@ -14,7 +14,16 @@
 //! order committed, so a frame never samples a region an in-flight
 //! predecessor is still overwriting.
 
-use std::{collections::HashMap, ffi::c_void, ptr::NonNull, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashMap,
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -26,8 +35,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResourceOptions, MTLSize,
-    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLCommandQueue, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource,
+    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -37,29 +46,42 @@ type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
+enum Entry {
+    Upload {
+        texture: Texture,
+        size: Size<DevicePixels>,
+    },
+    ExternalGpu {
+        texture: Texture,
+        generation: u64,
+    },
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 /// The textures one renderer's device owns, looked up by the draw path.
 static METAL_TEXTURES: RwLock<Option<Arc<MetalDynamicTextures>>> = RwLock::new(None);
 
-/// Installs the dynamic texture backend for `device`.
-///
-/// Called from the renderer's constructor. The first call wins: every
-/// renderer in the process selects the same Metal device, and textures must
-/// stay on the device that draws them.
-///
-/// `supports_shared_storage` is the renderer's own answer, not a guess from
-/// the device: only Apple GPUs can create shared textures on macOS, and an
-/// Intel Mac reports unified memory it cannot back a shared texture with.
-pub(crate) fn init(device: Device, supports_shared_storage: bool) {
+/// Installs the dynamic texture backend for `device` and returns its monotonic generation.
+pub(crate) fn init(device: Device, supports_shared_storage: bool) -> u64 {
     let mut textures = METAL_TEXTURES.write();
-    if textures.is_none() {
-        *textures = Some(Arc::new(MetalDynamicTextures {
-            device,
-            supports_shared_storage,
-            textures: Mutex::new(HashMap::new()),
-            pending_uploads: Mutex::new(Vec::new()),
-        }));
-        set_dynamic_texture_platform(textures.as_ref().unwrap().clone());
+    if let Some(existing) = textures.as_ref() {
+        if existing.device.registryID() == device.registryID() {
+            return existing.generation;
+        }
+        return NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let backend = Arc::new(MetalDynamicTextures {
+        device,
+        generation,
+        supports_shared_storage,
+        textures: Mutex::new(HashMap::new()),
+        pending_uploads: Mutex::new(Vec::new()),
+    });
+    set_dynamic_texture_platform(backend.clone());
+    *textures = Some(backend);
+    generation
 }
 
 /// The command queue every renderer in the process shares.
@@ -85,21 +107,15 @@ pub(crate) fn command_queue(device: &ProtocolObject<dyn MTLDevice>) -> Result<Co
 }
 
 /// The Metal texture behind an atlas texture id the scene carries, if it is
-/// one of this process's dynamic textures and it belongs to `device`.
+/// one of this process's dynamic textures and matches `device` and `expected_generation`.
 pub(crate) fn metal_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     id: gpui::AtlasTextureId,
+    expected_generation: u64,
 ) -> Option<Texture> {
     let dynamic_id = DynamicTextureId::from_atlas_texture_id(id)?;
     let textures = METAL_TEXTURES.read().clone()?;
-    if textures.device.registryID() != device.registryID() {
-        return None;
-    }
-    textures
-        .textures
-        .lock()
-        .get(&dynamic_id)
-        .map(|(texture, _)| texture.clone())
+    textures.texture_for_generation(device, dynamic_id, expected_generation)
 }
 
 /// Copies the staged texture updates into their textures on `command_buffer`.
@@ -132,8 +148,9 @@ pub(crate) fn encode_uploads(command_buffer: &ProtocolObject<dyn MTLCommandBuffe
         .drain(..)
         .collect::<Vec<_>>();
     for upload in pending {
-        let Some((texture, _)) = textures.textures.lock().get(&upload.id).cloned() else {
-            continue;
+        let texture = match textures.textures.lock().get(&upload.id) {
+            Some(Entry::Upload { texture, .. }) => texture.clone(),
+            _ => continue,
         };
         // SAFETY: the region lies inside the texture (checked when the upload
         // was staged), the source buffer holds exactly the region's rows
@@ -166,8 +183,9 @@ pub(crate) fn encode_uploads(command_buffer: &ProtocolObject<dyn MTLCommandBuffe
 
 struct MetalDynamicTextures {
     device: Device,
+    generation: u64,
     supports_shared_storage: bool,
-    textures: Mutex<HashMap<DynamicTextureId, (Texture, Size<DevicePixels>)>>,
+    textures: Mutex<HashMap<DynamicTextureId, Entry>>,
     /// Updates staged by [`update_texture`], copied into their textures by
     /// the frame that samples them (see [`encode_uploads`]). Bounded per
     /// texture by bytes; see the budget in [`update_texture`].
@@ -207,6 +225,57 @@ fn region(origin: (i32, i32), width: i32, height: i32) -> MTLRegion {
 }
 
 impl MetalDynamicTextures {
+    fn texture_for_generation(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        id: DynamicTextureId,
+        expected_generation: u64,
+    ) -> Option<Texture> {
+        if self.device.registryID() != device.registryID() {
+            return None;
+        }
+        match self.textures.lock().get(&id)? {
+            Entry::Upload { texture, .. } => Some(texture.clone()),
+            Entry::ExternalGpu {
+                texture,
+                generation,
+            } => {
+                let matches_active = *generation == self.generation;
+                let matches_expected =
+                    expected_generation == 0 || *generation == expected_generation;
+                (matches_active && matches_expected).then(|| texture.clone())
+            }
+        }
+    }
+
+    fn bind_external_gpu(
+        &self,
+        id: DynamicTextureId,
+        texture: &dyn Any,
+        generation: u64,
+    ) -> Result<()> {
+        let texture = texture.downcast_ref::<Texture>().context(
+            "expected Retained<ProtocolObject<dyn MTLTexture>> for Metal dynamic texture",
+        )?;
+        anyhow::ensure!(
+            texture.device().registryID() == self.device.registryID(),
+            "external Metal texture belongs to a different MTLDevice"
+        );
+        self.pending_uploads.lock().retain(|upload| upload.id != id);
+        if self.generation == generation {
+            self.textures.lock().insert(
+                id,
+                Entry::ExternalGpu {
+                    texture: texture.clone(),
+                    generation,
+                },
+            );
+        } else {
+            self.textures.lock().remove(&id);
+        }
+        Ok(())
+    }
+
     /// A standalone BGRA8 texture, shared storage when the device allows it.
     fn new_texture(&self, size: Size<DevicePixels>) -> Option<Texture> {
         let descriptor = MTLTextureDescriptor::new();
@@ -265,7 +334,9 @@ impl DynamicTexturePlatform for MetalDynamicTextures {
                 size.width.0 as usize * 4,
             );
         }
-        self.textures.lock().insert(id, (texture, size));
+        self.textures
+            .lock()
+            .insert(id, Entry::Upload { texture, size });
         Ok(())
     }
 
@@ -275,13 +346,13 @@ impl DynamicTexturePlatform for MetalDynamicTextures {
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
     ) -> Result<()> {
-        let entry = self
-            .textures
-            .lock()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("unknown dynamic texture {id:?}"))?;
-        let (_, texture_size) = entry;
+        let texture_size = match self.textures.lock().get(&id) {
+            Some(Entry::Upload { size, .. }) => *size,
+            Some(Entry::ExternalGpu { .. }) => {
+                anyhow::bail!("cannot CPU-upload into an external GPU dynamic texture");
+            }
+            None => anyhow::bail!("unknown dynamic texture {id:?}"),
+        };
 
         // The core validates the region against the created size; re-check
         // the region against this texture so a stale id cannot write past it.
@@ -367,6 +438,26 @@ impl DynamicTexturePlatform for MetalDynamicTextures {
         // would otherwise wait for a frame that will never sample them.
         self.pending_uploads.lock().retain(|upload| upload.id != id);
     }
+
+    fn register_gpu_texture(
+        &self,
+        id: DynamicTextureId,
+        _size: Size<DevicePixels>,
+        texture: &dyn Any,
+        generation: u64,
+    ) -> Result<()> {
+        self.bind_external_gpu(id, texture, generation)
+    }
+
+    fn update_gpu_texture(
+        &self,
+        id: DynamicTextureId,
+        _size: Size<DevicePixels>,
+        texture: &dyn Any,
+        generation: u64,
+    ) -> Result<()> {
+        self.bind_external_gpu(id, texture, generation)
+    }
 }
 
 #[cfg(test)]
@@ -400,6 +491,7 @@ mod tests {
         let device = MTLCreateSystemDefaultDevice()?;
         Some(MetalDynamicTextures {
             device,
+            generation: 7,
             supports_shared_storage: false,
             textures: Mutex::new(HashMap::new()),
             pending_uploads: Mutex::new(Vec::new()),
@@ -507,5 +599,73 @@ mod tests {
             backend.pending_uploads.lock().is_empty(),
             "removing the texture drops its staged updates"
         );
+    }
+
+    #[test]
+    fn external_gpu_texture_resolves_for_matching_generation_and_skips_mismatch() {
+        let Some(backend) = managed_backend() else {
+            return;
+        };
+        let tex_size = size_of(16, 16);
+        let texture = backend.new_texture(tex_size).expect("external texture");
+        let id = test_id(42);
+
+        backend
+            .register_gpu_texture(id, tex_size, &texture, 7)
+            .expect("register external gpu texture");
+
+        assert!(
+            backend
+                .texture_for_generation(&backend.device, id, 7)
+                .is_some()
+        );
+        assert!(
+            backend
+                .texture_for_generation(&backend.device, id, 8)
+                .is_none()
+        );
+
+        backend
+            .update_gpu_texture(id, tex_size, &texture, 6)
+            .expect("stale update drops binding cleanly");
+        assert!(
+            backend
+                .texture_for_generation(&backend.device, id, 7)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn external_gpu_texture_rejects_cpu_upload_and_removes_cleanly() {
+        let Some(backend) = managed_backend() else {
+            return;
+        };
+        let tex_size = size_of(8, 8);
+        let texture = backend.new_texture(tex_size).expect("external texture");
+        let id = test_id(43);
+
+        backend
+            .register_gpu_texture(id, tex_size, &texture, 7)
+            .expect("register external gpu texture");
+        assert!(
+            backend
+                .update_texture(id, bounds_at((0, 0), 8, 8), &packed_bytes(8, 8, 1))
+                .is_err()
+        );
+
+        backend.remove_texture(id);
+        assert!(
+            backend
+                .texture_for_generation(&backend.device, id, 7)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dynamic_texture_ids_never_collide_with_layer_tile_range() {
+        let id = test_id(0);
+        let atlas_id = id.atlas_texture_id();
+        assert!(atlas_id.index < gpui::LAYER_TILE_TEXTURE_BASE);
+        assert!(gpui::decode_layer_tile(atlas_id, gpui::TileId(0)).is_none());
     }
 }

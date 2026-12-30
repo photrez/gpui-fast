@@ -2384,6 +2384,10 @@ impl PlatformWindow for MacWindow {
         None
     }
 
+    fn gpu_device(&self) -> Option<gpui::GpuDevice> {
+        Some(self.0.lock().renderer.gpu_device())
+    }
+
     fn debug_state(&self) -> serde_json::Value {
         let state = self.0.lock();
         let window = state.native_window();
@@ -3115,9 +3119,7 @@ extern "C" fn handle_key_event(
                     && !key_down_event.keystroke.modifiers.control
                     && !key_down_event.keystroke.modifiers.function
                     && !key_down_event.keystroke.modifiers.platform
-                    && !crate::fast::ime_key::navigation_key_skips_ime(
-                        &key_down_event.keystroke,
-                    ))
+                    && !crate::fast::ime_key::navigation_key_skips_ime(&key_down_event.keystroke))
             {
                 {
                     let mut lock = window_state.as_ref().lock();

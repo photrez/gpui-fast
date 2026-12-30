@@ -126,6 +126,7 @@ impl InstanceBufferPool {
 
 pub struct MetalRenderer {
     pub(crate) device: Retained<ProtocolObject<dyn MTLDevice>>,
+    generation: u64,
     pub(crate) layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     pub(crate) is_unified_memory: bool,
@@ -378,7 +379,8 @@ impl MetalRenderer {
             reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
         )]
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
-        crate::fast::dynamic_textures::init(device.clone(), supports_shared_storage);
+        let generation =
+            crate::fast::dynamic_textures::init(device.clone(), supports_shared_storage);
         let mut cache = ptr::null_mut();
         // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
         let status = unsafe {
@@ -394,6 +396,7 @@ impl MetalRenderer {
 
         Ok(Self {
             device,
+            generation,
             layer,
             presents_with_transaction: false,
             is_apple_gpu,
@@ -436,6 +439,13 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    pub fn gpu_device(&self) -> gpui::GpuDevice {
+        gpui::GpuDevice::new(
+            gpui::GpuHandle::new((self.device.clone(), self.command_queue.clone())),
+            self.generation,
+        )
     }
 
     pub fn presents_with_transaction(&self) -> bool {
@@ -1106,8 +1116,9 @@ impl MetalRenderer {
             return;
         }
 
-        let Some(texture) = crate::fast::dynamic_textures::metal_texture(&self.device, texture_id)
-            .or_else(|| self.sprite_atlas.metal_texture(texture_id))
+        let Some(texture) =
+            crate::fast::dynamic_textures::metal_texture(&self.device, texture_id, self.generation)
+                .or_else(|| self.sprite_atlas.metal_texture(texture_id))
         else {
             return;
         };
@@ -1168,8 +1179,9 @@ impl MetalRenderer {
         ) {
             return;
         }
-        let Some(texture) = crate::fast::dynamic_textures::metal_texture(&self.device, texture_id)
-            .or_else(|| self.sprite_atlas.metal_texture(texture_id))
+        let Some(texture) =
+            crate::fast::dynamic_textures::metal_texture(&self.device, texture_id, self.generation)
+                .or_else(|| self.sprite_atlas.metal_texture(texture_id))
         else {
             return;
         };
