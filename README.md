@@ -6,6 +6,12 @@ Photrez editor. It adds:
 
 - `App::set_pointer_hidden` and Linux pointer hold (Wayland and X11) for custom
   canvas cursors.
+- Cross-platform custom cursor registration and unified `ActiveCursor`
+  (`System`, `Custom`, `Hidden`) with declarative `Style::custom_cursor`,
+  imperative zero-redraw `Window::set_hitbox_cursor`, and per-window DPI/Retina
+  native cursor backends on Windows (`CreateIconFromResourceEx`), macOS
+  (`NSBitmapImageRep`/`NSCursor`), and Linux (Wayland `wl_shm`/`wp_viewport`
+  and X11 RENDER).
 - `PlatformWindow::gpu_device()` / `Window::gpu_device()` exposing the active
   D3D11 (Windows) or Metal device + shared command queue (macOS) handle and a
   monotonic device generation counter.

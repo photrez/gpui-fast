@@ -32,7 +32,9 @@ pub(crate) struct TestPlatform {
     pub(crate) active_window: RefCell<Option<TestWindow>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
-    pub(crate) active_cursor: Mutex<CursorStyle>,
+    pub(crate) active_cursor: Mutex<crate::ActiveCursor>,
+    pub(crate) registered_custom_cursors:
+        Mutex<gpui_util::collections::FxHashMap<crate::CustomCursorId, crate::CustomCursorSpec>>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
@@ -90,6 +92,15 @@ pub(crate) struct TestPrompts {
 impl TestPlatform {
     #[cfg(test)]
     pub(crate) fn cursor_style(&self) -> CursorStyle {
+        match *self.active_cursor.lock() {
+            crate::ActiveCursor::System(style) => style,
+            _ => CursorStyle::Arrow,
+        }
+    }
+
+    /// Returns the most recent active cursor applied on this test platform.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn active_cursor(&self) -> crate::ActiveCursor {
         *self.active_cursor.lock()
     }
 
@@ -202,6 +213,7 @@ impl TestPlatform {
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
+            registered_custom_cursors: Default::default(),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
             active_window: Default::default(),
@@ -715,15 +727,39 @@ impl Platform for TestPlatform {
     }
 
     fn set_cursor_style(&self, style: crate::CursorStyle) {
-        *self.active_cursor.lock() = style;
+        *self.active_cursor.lock() = crate::ActiveCursor::System(style);
+    }
+
+    fn set_active_cursor(&self, cursor: crate::ActiveCursor) {
+        *self.active_cursor.lock() = cursor;
+    }
+
+    fn register_custom_cursor(
+        &self,
+        id: crate::CustomCursorId,
+        spec: crate::CustomCursorSpec,
+    ) -> Result<()> {
+        self.registered_custom_cursors.lock().insert(id, spec);
+        Ok(())
+    }
+
+    fn unregister_custom_cursor(&self, id: crate::CustomCursorId) {
+        self.registered_custom_cursors.lock().remove(&id);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {}
 
-    fn set_pointer_hidden(&self, _hidden: bool) {}
+    fn set_pointer_hidden(&self, hidden: bool) {
+        let mut active = self.active_cursor.lock();
+        if hidden {
+            *active = crate::ActiveCursor::Hidden;
+        } else if *active == crate::ActiveCursor::Hidden {
+            *active = crate::ActiveCursor::System(CursorStyle::Arrow);
+        }
+    }
 
     fn is_cursor_visible(&self) -> bool {
-        true
+        *self.active_cursor.lock() != crate::ActiveCursor::Hidden
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {

@@ -526,6 +526,17 @@ impl TestAppContext {
             .simulate_visual_viewport_change(bounds);
     }
 
+    /// Returns the most recent active cursor applied on the test platform.
+    pub fn active_cursor(&self) -> crate::ActiveCursor {
+        self.test_platform.active_cursor()
+    }
+
+    /// Simulates the OS pointer entering or leaving `window_handle`.
+    pub fn simulate_window_hover(&self, window_handle: AnyWindowHandle, hovered: bool) {
+        self.test_window(window_handle)
+            .simulate_hover_status_change(hovered);
+    }
+
     /// Simulates the window moving to a display with a different scale factor.
     pub fn simulate_window_scale_factor_change(
         &self,
@@ -882,6 +893,16 @@ impl VisualTestContext {
             cx: cx.clone(),
             window,
         }
+    }
+
+    /// Returns the most recent active cursor applied on the test platform.
+    pub fn active_cursor(&self) -> crate::ActiveCursor {
+        self.cx.active_cursor()
+    }
+
+    /// Simulates the OS pointer entering or leaving this window.
+    pub fn simulate_window_hover(&mut self, hovered: bool) {
+        self.cx.simulate_window_hover(self.window, hovered);
     }
 
     /// Wait until there are no more pending tasks.

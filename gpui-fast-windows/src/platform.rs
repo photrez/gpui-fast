@@ -93,8 +93,8 @@ pub(crate) struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
     menus: RefCell<Vec<OwnedMenu>>,
     jump_list: RefCell<JumpList>,
-    // NOTE: standard cursor handles don't need to close.
-    pub(crate) current_cursor: Cell<Option<HCURSOR>>,
+    // Shared across windows on the UI thread for per-window DPI cursor resolution.
+    pub(crate) cursor_registry: Rc<RefCell<WindowsCursorRegistry>>,
     /// Shared with each window so `WM_SETCURSOR` can read it directly.
     pub(crate) cursor_visible: Arc<AtomicBool>,
     /// Shared with each window to coordinate draws across windows on the UI
@@ -123,12 +123,12 @@ impl WindowsPlatformState {
     fn new() -> Self {
         let callbacks = PlatformCallbacks::default();
         let jump_list = JumpList::new();
-        let current_cursor = load_cursor(CursorStyle::Arrow);
+        let cursor_registry = Rc::new(RefCell::new(WindowsCursorRegistry::new()));
 
         Self {
             callbacks,
             jump_list: RefCell::new(jump_list),
-            current_cursor: Cell::new(current_cursor),
+            cursor_registry,
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
@@ -310,7 +310,7 @@ impl WindowsPlatform {
         Ok(WindowCreationInfo {
             icon: self.icon,
             executor: self.foreground_executor.clone(),
-            current_cursor: self.inner.state.current_cursor.get(),
+            cursor_registry: self.inner.state.cursor_registry.clone(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
             drop_target_helper: self
                 .drop_target_helper
@@ -1041,15 +1041,46 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let hcursor = load_cursor(style);
-        if self.inner.state.current_cursor.get().map(|c| c.0) != hcursor.map(|c| c.0) {
+        self.set_active_cursor(ActiveCursor::System(style));
+    }
+
+    fn set_active_cursor(&self, cursor: ActiveCursor) {
+        let changed = self
+            .inner
+            .state
+            .cursor_registry
+            .borrow_mut()
+            .set_active_cursor(cursor);
+        if changed {
             self.post_message(
                 WM_GPUI_CURSOR_STYLE_CHANGED,
                 WPARAM(self.inner.validation_number),
-                LPARAM(hcursor.map_or(0, |c| c.0 as isize)),
+                LPARAM(0),
             );
-            self.inner.state.current_cursor.set(hcursor);
         }
+    }
+
+    fn register_custom_cursor(
+        &self,
+        id: CustomCursorId,
+        spec: CustomCursorSpec,
+    ) -> Result<()> {
+        self.inner
+            .state
+            .cursor_registry
+            .borrow_mut()
+            .register(id, spec);
+        Ok(())
+    }
+
+    fn unregister_custom_cursor(&self, id: CustomCursorId) {
+        let evicted = self
+            .inner
+            .state
+            .cursor_registry
+            .borrow_mut()
+            .take_unregistered(id);
+        self.inner.refresh_all_windows_and_destroy_cursors(evicted);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -1236,6 +1267,17 @@ impl WindowsPlatformInner {
             .iter()
             .find(|window| window.as_raw() == hwnd)
             .and_then(|window| window_from_hwnd(window.as_raw()))
+    }
+
+    pub(crate) fn refresh_all_windows_and_destroy_cursors(&self, evicted: Vec<HCURSOR>) {
+        if let Some(handles) = self.raw_window_handles.upgrade() {
+            for handle in handles.read().iter() {
+                if let Some(window) = window_from_hwnd(handle.as_raw()) {
+                    window.refresh_cursor_for_window(handle.as_raw());
+                }
+            }
+        }
+        destroy_cursors(evicted);
     }
 
     fn translate_accelerator(&self, msg: &MSG) -> bool {
@@ -1562,7 +1604,7 @@ impl Drop for WindowsPlatform {
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
     pub(crate) executor: ForegroundExecutor,
-    pub(crate) current_cursor: Option<HCURSOR>,
+    pub(crate) cursor_registry: Rc<RefCell<WindowsCursorRegistry>>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
     pub(crate) drop_target_helper: crate::fast::drop_target_helper::LazyDropTargetHelper,
     pub(crate) validation_number: usize,

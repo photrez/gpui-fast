@@ -614,6 +614,35 @@ pub trait Platform: 'static {
 
     fn set_cursor_style(&self, style: CursorStyle);
 
+    /// Sets the active cursor (system, registered custom, or hidden).
+    fn set_active_cursor(&self, cursor: crate::ActiveCursor) {
+        match cursor {
+            crate::ActiveCursor::System(style) => {
+                self.set_pointer_hidden(false);
+                self.set_cursor_style(style);
+            }
+            crate::ActiveCursor::Custom(_) => {
+                self.set_pointer_hidden(false);
+                self.set_cursor_style(CursorStyle::Arrow);
+            }
+            crate::ActiveCursor::Hidden => {
+                self.set_pointer_hidden(true);
+            }
+        }
+    }
+
+    /// Registers a custom cursor bitmap specification under `id`.
+    fn register_custom_cursor(
+        &self,
+        _id: crate::CustomCursorId,
+        _spec: crate::CustomCursorSpec,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Unregisters a previously registered custom cursor and releases platform resources.
+    fn unregister_custom_cursor(&self, _id: crate::CustomCursorId) {}
+
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.
     fn hide_cursor_until_mouse_moves(&self);

@@ -41,6 +41,8 @@ mod assets;
 #[path = "fast/bounds_tree.rs"]
 mod bounds_tree;
 mod color;
+/// Custom cursor registration types and premultiplied resampling helpers.
+pub mod custom_cursor;
 mod element;
 mod elements;
 mod executor;
@@ -119,6 +121,7 @@ pub use app::*;
 pub use asset_cache::*;
 pub use assets::*;
 pub use color::*;
+pub use custom_cursor::{ActiveCursor, CustomCursorFrame, CustomCursorId, CustomCursorSpec};
 pub use element::*;
 pub use elements::*;
 pub use executor::*;

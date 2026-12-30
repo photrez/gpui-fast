@@ -238,6 +238,7 @@ features = [
     "randr",
     "xinput",
     "cursor",
+    "render",
     "resource_manager",
     "sync",
     "dri3",

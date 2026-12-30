@@ -939,6 +939,7 @@ impl WindowsWindowInner {
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
+        self.refresh_cursor_for_window(handle);
         #[cfg(feature = "d3d11")]
         gpui_renderer_d3d11::fast::release_tiles(&mut self.state.renderer.borrow_mut());
         self.state
@@ -1286,19 +1287,43 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
-        let had_cursor = self.state.current_cursor.get().is_some();
+    pub(crate) fn refresh_cursor_for_window(&self, handle: HWND) {
+        let previous = self.state.current_cursor.get();
+        let resolved = self
+            .state
+            .cursor_registry
+            .borrow_mut()
+            .resolve_for_scale(self.state.scale_factor.get());
+        self.state.current_cursor.set(resolved);
 
-        self.state.current_cursor.set(if lparam.0 == 0 {
-            None
-        } else {
-            Some(HCURSOR(lparam.0 as _))
-        });
-
-        if had_cursor != self.state.current_cursor.get().is_some() {
-            unsafe { SetCursor(self.state.current_cursor.get()) };
+        if previous.map(|c| c.0) != resolved.map(|c| c.0)
+            && self.state.hovered.get()
+            && self.state.cursor_visible.load(Ordering::Relaxed)
+            && is_cursor_in_client_area(handle)
+        {
+            unsafe { SetCursor(resolved) };
         }
+    }
 
+    fn refresh_cursor_base_size(&self, handle: HWND) {
+        let (changed, evicted) = self
+            .state
+            .cursor_registry
+            .borrow_mut()
+            .refresh_cursor_base_size();
+        if !changed {
+            return;
+        }
+        if let Some(platform) = self.platform.upgrade() {
+            platform.refresh_all_windows_and_destroy_cursors(evicted);
+        } else {
+            self.refresh_cursor_for_window(handle);
+            destroy_cursors(evicted);
+        }
+    }
+
+    fn handle_cursor_changed(&self, handle: HWND) -> Option<isize> {
+        self.refresh_cursor_for_window(handle);
         Some(0)
     }
 
@@ -1348,6 +1373,9 @@ impl WindowsWindowInner {
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
 
             self.system_settings().update(wparam.0);
+            if wparam.0 == SPI_SETCURSORS.0 as usize {
+                self.refresh_cursor_base_size(handle);
+            }
         } else {
             self.handle_system_theme_changed(handle, lparam)?;
         };
@@ -1376,6 +1404,10 @@ impl WindowsWindowInner {
                     self.state.callbacks.appearance_changed.set(Some(callback));
                     configure_dwm_dark_mode(handle, new_appearance);
                 }
+            } else if parameter_string.eq_ignore_ascii_case("Control Panel\\Cursors")
+                || parameter_string.eq_ignore_ascii_case("Cursors")
+            {
+                self.refresh_cursor_base_size(handle);
             }
         }
         Some(0)
@@ -1452,7 +1484,7 @@ impl WindowsWindowInner {
             return None;
         }
         match message {
-            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
+            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(handle),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
@@ -1965,6 +1997,29 @@ fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Opt
         Some(E_NOINTERFACE.0 as isize)
     } else {
         None
+    }
+}
+
+fn is_cursor_in_client_area(handle: HWND) -> bool {
+    unsafe {
+        if !IsWindowEnabled(handle).as_bool() {
+            return false;
+        }
+        let mut cursor_pos = POINT::default();
+        if GetCursorPos(&mut cursor_pos).is_err() {
+            return false;
+        }
+        let mut client_rect = RECT::default();
+        if GetClientRect(handle, &mut client_rect).is_err() {
+            return false;
+        }
+        if !ScreenToClient(handle, &mut cursor_pos).as_bool() {
+            return false;
+        }
+        cursor_pos.x >= client_rect.left
+            && cursor_pos.x < client_rect.right
+            && cursor_pos.y >= client_rect.top
+            && cursor_pos.y < client_rect.bottom
     }
 }
 

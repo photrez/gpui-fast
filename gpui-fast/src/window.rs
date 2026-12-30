@@ -40,8 +40,6 @@ use gpui_util::{
     collections::{FxHashMap, FxHashSet},
     measure, post_inc,
 };
-use itertools::FoldWhile::{Continue, Done};
-use itertools::Itertools;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::CFRetained;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -762,7 +760,7 @@ pub(crate) type AnyMouseListener =
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
-    pub(crate) style: CursorStyle,
+    pub(crate) cursor: crate::ActiveCursor,
 }
 
 #[derive(Default, Eq, PartialEq)]
@@ -1193,19 +1191,28 @@ impl Frame {
         }
     }
 
-    pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
-        self.cursor_styles
-            .iter()
-            .rev()
-            .fold_while(None, |style, request| match request.hitbox_id {
-                None => Done(Some(request.style)),
-                Some(hitbox_id) => Continue(style.or_else(|| {
-                    hitbox_id
-                        .is_hovered_ignoring_last_input(window)
-                        .then_some(request.style)
-                })),
-            })
-            .into_inner()
+    pub(crate) fn active_cursor(&self, window: &Window) -> Option<crate::ActiveCursor> {
+        let mut captured_cursor = None;
+        let mut hovered_cursor = None;
+        for request in self.cursor_styles.iter().rev() {
+            match request.hitbox_id {
+                None => return Some(request.cursor),
+                Some(hitbox_id) => {
+                    let resolved = window
+                        .live_cursor_overrides
+                        .get(&hitbox_id)
+                        .copied()
+                        .unwrap_or(request.cursor);
+                    if window.captured_hitbox == Some(hitbox_id) && captured_cursor.is_none() {
+                        captured_cursor = Some(resolved);
+                    }
+                    if hovered_cursor.is_none() && hitbox_id.is_hovered_ignoring_last_input(window) {
+                        hovered_cursor = Some(resolved);
+                    }
+                }
+            }
+        }
+        captured_cursor.or(hovered_cursor)
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
@@ -1661,6 +1668,8 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     pub(crate) captured_hitbox: Option<HitboxId>,
+    /// Imperative per-hitbox cursor overrides cleared after each frame swap.
+    pub(crate) live_cursor_overrides: FxHashMap<HitboxId, crate::ActiveCursor>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2868,6 +2877,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            live_cursor_overrides: FxHashMap::default(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -3001,7 +3011,12 @@ impl Window {
                 "cached": self.modifiers,
                 "platform": platform_window.modifiers(),
             },
-            "cursor_style": self.rendered_frame.cursor_style(self),
+            "cursor_style": self.rendered_frame.active_cursor(self).and_then(|cursor| {
+                match cursor {
+                    crate::ActiveCursor::System(style) => Some(style),
+                    _ => None,
+                }
+            }),
             "frame": {
                 "dirty": self.invalidator.is_dirty(),
                 "needs_present": self.needs_present.get(),
@@ -4407,6 +4422,7 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.live_cursor_overrides.clear();
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
@@ -5079,10 +5095,15 @@ impl Window {
     /// Updates the cursor style at the platform level. This method should only be called
     /// during the paint phase of element drawing.
     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
+        self.set_active_cursor(crate::ActiveCursor::System(style), hitbox);
+    }
+
+    /// Updates the active cursor (system, registered custom, or hidden) for `hitbox` during paint.
+    pub fn set_active_cursor(&mut self, cursor: crate::ActiveCursor, hitbox: &Hitbox) {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
-            style,
+            cursor,
         });
     }
 
@@ -5091,11 +5112,27 @@ impl Window {
     /// `set_cursor_style`. This method should only be called during the paint
     /// phase of element drawing.
     pub fn set_window_cursor_style(&mut self, style: CursorStyle) {
+        self.set_window_active_cursor(crate::ActiveCursor::System(style));
+    }
+
+    /// Updates the active cursor for the entire window during the paint phase.
+    pub fn set_window_active_cursor(&mut self, cursor: crate::ActiveCursor) {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
-            style,
+            cursor,
         })
+    }
+
+    /// Imperatively updates the active cursor for an existing hitbox without scheduling a redraw.
+    pub fn set_hitbox_cursor(
+        &mut self,
+        hitbox_id: HitboxId,
+        cursor: crate::ActiveCursor,
+        cx: &mut App,
+    ) {
+        self.live_cursor_overrides.insert(hitbox_id, cursor);
+        self.reset_cursor_style(cx);
     }
 
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
@@ -6737,11 +6774,12 @@ impl Window {
                 return;
             }
             // A drag can start before the next paint records its cursor in the frame.
-            let style = cx
+            let cursor = cx
                 .active_drag_cursor_style()
-                .or_else(|| self.rendered_frame.cursor_style(self))
-                .unwrap_or(CursorStyle::Arrow);
-            cx.platform.set_cursor_style(style);
+                .map(crate::ActiveCursor::System)
+                .or_else(|| self.rendered_frame.active_cursor(self))
+                .unwrap_or(crate::ActiveCursor::System(CursorStyle::Arrow));
+            cx.platform.set_active_cursor(cursor);
         }
     }
 

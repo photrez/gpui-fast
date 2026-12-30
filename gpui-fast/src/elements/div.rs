@@ -2560,6 +2560,7 @@ impl Interactivity {
         self.hitbox_behavior != HitboxBehavior::Normal
             || self.window_control.is_some()
             || style.mouse_cursor.is_some()
+            || style.custom_cursor.is_some()
             || self.group.is_some()
             || self.scroll_offset.is_some()
             || self.tracked_focus_handle.is_some()
@@ -2732,10 +2733,14 @@ impl Interactivity {
                                                 if let Some(mouse_cursor) = drag.cursor_style {
                                                     window.set_window_cursor_style(mouse_cursor);
                                                 }
-                                            } else {
-                                                if let Some(mouse_cursor) = style.mouse_cursor {
-                                                    window.set_cursor_style(mouse_cursor, hitbox);
-                                                }
+                                            } else if let Some(custom_cursor) = style.custom_cursor
+                                            {
+                                                window.set_active_cursor(
+                                                    crate::ActiveCursor::Custom(custom_cursor),
+                                                    hitbox,
+                                                );
+                                            } else if let Some(mouse_cursor) = style.mouse_cursor {
+                                                window.set_cursor_style(mouse_cursor, hitbox);
                                             }
 
                                             if let Some(group) = self.group.clone() {

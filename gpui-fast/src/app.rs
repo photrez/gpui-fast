@@ -1062,6 +1062,8 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) pointer_hidden: Cell<bool>,
+    pub(crate) next_custom_cursor_id: Cell<u32>,
+    pub(crate) registered_custom_cursors: RefCell<FxHashSet<crate::CustomCursorId>>,
     pub(crate) reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
@@ -1184,6 +1186,8 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 pointer_hidden: Cell::new(false),
+                next_custom_cursor_id: Cell::new(1),
+                registered_custom_cursors: RefCell::new(FxHashSet::default()),
                 reduce_motion: false,
                 synced_animation_epoch,
                 power_mode,
@@ -2134,6 +2138,30 @@ impl App {
             self.platform.set_pointer_hidden(true);
         } else if was_hidden {
             self.platform.set_pointer_hidden(false);
+        }
+    }
+
+    /// Registers a custom cursor with the platform and returns its compact handle.
+    pub fn register_custom_cursor(
+        &self,
+        spec: crate::CustomCursorSpec,
+    ) -> Result<crate::CustomCursorId> {
+        spec.validate()?;
+        let raw_id = self.next_custom_cursor_id.get();
+        let non_zero = std::num::NonZeroU32::new(raw_id)
+            .ok_or_else(|| anyhow::anyhow!("custom cursor identifier space exhausted"))?;
+        let next_raw = raw_id.checked_add(1).unwrap_or(0);
+        let id = crate::CustomCursorId::new(non_zero);
+        self.platform.register_custom_cursor(id, spec)?;
+        self.next_custom_cursor_id.set(next_raw);
+        self.registered_custom_cursors.borrow_mut().insert(id);
+        Ok(id)
+    }
+
+    /// Unregisters a previously registered custom cursor and releases platform resources.
+    pub fn unregister_custom_cursor(&self, id: crate::CustomCursorId) {
+        if self.registered_custom_cursors.borrow_mut().remove(&id) {
+            self.platform.unregister_custom_cursor(id);
         }
     }
 

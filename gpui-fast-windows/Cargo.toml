@@ -64,6 +64,10 @@ windows-manifest-provided-by-host = []
 [lib]
 name = "gpui_platform_windows"
 path = "src/gpui_platform_windows.rs"
+
+[[test]]
+name = "custom_cursor"
+path = "tests/custom_cursor.rs"
 doctest = false
 
 [build-dependencies.embed-resource]

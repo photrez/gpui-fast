@@ -377,16 +377,13 @@ pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -
     )
 }
 
-/// Stores the cursor style on the active GPUI window and invalidates its cursor rects.
+/// Stores the active cursor on the active GPUI window, invalidates its cursor rects,
+/// and applies it immediately when the pointer is over the GPUI view.
 ///
 /// # Safety
 ///
-/// This function is not thread safe. Callers must ensure this is called on the AppKit main
-/// thread because it reads the active AppKit window and updates GPUI window state associated
-/// with Objective-C objects.
-pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
-    // SAFETY: The caller guarantees AppKit main-thread access. `is_gpui_window` ensures the
-    // window has our WINDOW_STATE_IVAR before reading it.
+/// Must be called on the AppKit main thread.
+pub(crate) unsafe fn set_active_window_cursor(cursor: gpui::ActiveCursor) {
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let key_window: *mut AnyObject = msg_send![app, keyWindow];
@@ -404,14 +401,93 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
         };
 
         let window_state = get_window_state(&*active_window);
-        let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
-            let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
-            ];
+        let apply_info = {
+            let mut state = window_state.lock();
+            if state.active_cursor == cursor {
+                return;
+            }
+            state.active_cursor = cursor;
+            let native_window = state.native_window;
+            let native_view = state.native_view;
+            let native_owns = native_views::native_view_sets_cursor(&state);
+            let registry = state.cursor_registry.clone();
+            (native_window, native_view, native_owns, registry)
+        };
+        let (native_window, native_view, native_owns, registry) = apply_info;
+        let _: () = msg_send![
+            native_window,
+            invalidateCursorRectsForView: native_view.as_ptr()
+        ];
+        if !native_owns && pointer_in_view(native_window, native_view.as_ptr()) {
+            let ns_cursor = registry.borrow_mut().resolve_native_cursor(cursor);
+            let _: () = msg_send![ns_cursor, set];
         }
+    }
+}
+
+/// Detaches a custom cursor from any live GPUI window before its `Retained<NSCursor>` drops.
+///
+/// # Safety
+///
+/// Must be called on the AppKit main thread.
+pub(crate) unsafe fn detach_custom_cursor_from_windows(
+    id: gpui::CustomCursorId,
+    fallback: CursorStyle,
+) {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let windows: *mut AnyObject = msg_send![app, windows];
+        if windows.is_null() {
+            return;
+        }
+        let count: usize = msg_send![windows, count];
+        let replacement = gpui::ActiveCursor::System(fallback);
+        for index in 0..count {
+            let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+            if window.is_null() || !is_gpui_window(window) {
+                continue;
+            }
+            let window_state = get_window_state(&*window);
+            let detached = {
+                let mut state = window_state.lock();
+                if state.active_cursor != gpui::ActiveCursor::Custom(id) {
+                    continue;
+                }
+                state.active_cursor = replacement;
+                (
+                    state.native_window,
+                    state.native_view,
+                    native_views::native_view_sets_cursor(&state),
+                )
+            };
+            let (native_window, native_view, native_owns) = detached;
+            let _: () = msg_send![
+                native_window,
+                invalidateCursorRectsForView: native_view.as_ptr()
+            ];
+            if !native_owns && pointer_in_view(native_window, native_view.as_ptr()) {
+                let fallback_cursor = native_cursor(fallback);
+                let _: () = msg_send![fallback_cursor, set];
+            }
+        }
+    }
+}
+
+unsafe fn pointer_in_view(window: *mut AnyObject, view: *mut AnyObject) -> bool {
+    unsafe {
+        let Some(window_point) = crate::fast::composition::pointer_location(window) else {
+            return false;
+        };
+        let view_point: NSPoint = msg_send![
+            view,
+            convertPoint: window_point,
+            fromView: std::ptr::null::<AnyObject>()
+        ];
+        let bounds: NSRect = msg_send![view, bounds];
+        view_point.x >= bounds.origin.x
+            && view_point.x <= bounds.origin.x + bounds.size.width
+            && view_point.y >= bounds.origin.y
+            && view_point.y <= bounds.origin.y + bounds.size.height
     }
 }
 
@@ -673,7 +749,8 @@ pub(crate) struct MacWindowState {
     pub(crate) fast_composition: crate::fast::composition::MacComposition,
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
-    cursor_style: CursorStyle,
+    active_cursor: gpui::ActiveCursor,
+    cursor_registry: Rc<std::cell::RefCell<crate::MacCursorRegistry>>,
     cursor_visible: Arc<AtomicBool>,
     pub(crate) frame_source: FrameSource,
     /// Idle pausing while the `CVDisplayLink` paces frames.
@@ -1048,6 +1125,7 @@ impl MacWindow {
             ..
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
+        cursor_registry: Rc<std::cell::RefCell<crate::MacCursorRegistry>>,
         foreground_executor: ForegroundExecutor,
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
@@ -1205,7 +1283,8 @@ impl MacWindow {
                     ),
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
-                    cursor_style: CursorStyle::Arrow,
+                    active_cursor: gpui::ActiveCursor::System(CursorStyle::Arrow),
+                    cursor_registry,
                     cursor_visible,
                     frame_source,
                     display_link_idle:
@@ -2440,7 +2519,7 @@ impl PlatformWindow for MacWindow {
                 .map(|visibility| format!("{visibility:?}")),
             "activated_at_least_once": state.activated_least_once,
             "cursor": {
-                "cached_style": state.cursor_style,
+                "cached_cursor": format!("{:?}", state.active_cursor),
                 "cached_visible": state.cursor_visible.load(Ordering::Relaxed),
             },
         })
@@ -2930,15 +3009,17 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
         let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
 
         let window_state = get_window_state(this);
-        let cursor_style = {
+        let (active_cursor, cursor_registry) = {
             let lock = window_state.lock();
             if native_views::native_view_sets_cursor(&lock) {
                 return;
             }
-            lock.cursor_style
+            (lock.active_cursor, lock.cursor_registry.clone())
         };
 
-        let cursor = native_cursor(cursor_style);
+        let cursor = cursor_registry
+            .borrow_mut()
+            .resolve_native_cursor(active_cursor);
 
         let bounds = crate::fast::composition::cursor_rect(&window_state, msg_send![this, bounds]);
         let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];

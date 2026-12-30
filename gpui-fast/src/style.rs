@@ -299,6 +299,9 @@ pub struct Style {
     /// The mouse cursor style shown when the mouse pointer is over an element.
     pub mouse_cursor: Option<CursorStyle>,
 
+    /// A registered custom cursor shown when the mouse pointer is over an element.
+    pub custom_cursor: Option<crate::CustomCursorId>,
+
     /// The opacity of this element
     pub opacity: Option<f32>,
 
@@ -818,6 +821,7 @@ impl Default for Style {
             box_shadow: Default::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
+            custom_cursor: None,
             opacity: None,
             grid_rows: None,
             grid_cols: None,

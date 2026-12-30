@@ -2,7 +2,8 @@
 use crate::{
     AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
     MacWindow, NSStringExt, events::key_to_menu_equivalent, main_thread_marker, ns_string,
-    pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
+    pasteboard::Pasteboard, renderer, detach_custom_cursor_from_windows,
+    set_active_window_cursor,
     system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
@@ -194,6 +195,7 @@ pub(crate) struct MacPlatformState {
     keyboard_mapper: Rc<MacKeyboardMapper>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
+    cursor_registry: Rc<std::cell::RefCell<MacCursorRegistry>>,
     system_notifications: crate::system_notifications::SystemNotificationState,
 }
 
@@ -262,6 +264,7 @@ impl MacPlatform {
             menus: None,
             keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
+            cursor_registry: Rc::new(std::cell::RefCell::new(MacCursorRegistry::default())),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
         Self(state, marker)
@@ -717,10 +720,11 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let (cursor_visible, foreground_executor, renderer_context) = {
+        let (cursor_visible, cursor_registry, foreground_executor, renderer_context) = {
             let guard = self.0.lock();
             (
                 guard.cursor_visible.clone(),
+                guard.cursor_registry.clone(),
                 guard.foreground_executor.clone(),
                 guard.renderer_context.clone(),
             )
@@ -731,6 +735,7 @@ impl Platform for MacPlatform {
             handle,
             options,
             cursor_visible,
+            cursor_registry,
             foreground_executor,
             renderer_context,
             self.1,
@@ -1061,8 +1066,15 @@ impl Platform for MacPlatform {
             let cursor = unsafe { crate::window::native_cursor(*style) };
             ptr::eq(cursor, current_cursor)
         });
+        let current_cursor_kind = self
+            .0
+            .lock()
+            .cursor_registry
+            .borrow()
+            .identify_cursor_ptr(current_cursor);
         serde_json::json!({
             "current_cursor_style": current_cursor_style,
+            "current_cursor_kind": current_cursor_kind,
             "app_is_active": app.isActive(),
             "app_is_hidden": app.isHidden(),
             "app_occlusion_state_visible": app
@@ -1186,9 +1198,42 @@ impl Platform for MacPlatform {
     /// Match cursor style to one of the styles available
     /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
     fn set_cursor_style(&self, style: CursorStyle) {
+        self.set_active_cursor(gpui::ActiveCursor::System(style));
+    }
+
+    fn set_active_cursor(&self, cursor: gpui::ActiveCursor) {
         unsafe {
-            set_active_window_cursor_style(style);
+            set_active_window_cursor(cursor);
         }
+    }
+
+    fn register_custom_cursor(
+        &self,
+        id: gpui::CustomCursorId,
+        spec: gpui::CustomCursorSpec,
+    ) -> Result<()> {
+        let registry = self.0.lock().cursor_registry.clone();
+        registry.borrow_mut().register(id, &spec)
+    }
+
+    fn unregister_custom_cursor(&self, id: gpui::CustomCursorId) {
+        let registry = self.0.lock().cursor_registry.clone();
+        let removed = registry.borrow_mut().remove(id);
+        if let Some(entry) = removed {
+            unsafe {
+                detach_custom_cursor_from_windows(id, entry.fallback);
+            }
+            drop(entry);
+        }
+    }
+
+    fn set_pointer_hidden(&self, hidden: bool) {
+        let cursor = if hidden {
+            gpui::ActiveCursor::Hidden
+        } else {
+            gpui::ActiveCursor::System(CursorStyle::Arrow)
+        };
+        self.set_active_cursor(cursor);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {

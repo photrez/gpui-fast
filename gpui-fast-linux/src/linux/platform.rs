@@ -1059,6 +1059,22 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().set_cursor_style(style)
     }
 
+    fn set_active_cursor(&self, cursor: gpui::ActiveCursor) {
+        self.connection.borrow().set_active_cursor(cursor)
+    }
+
+    fn register_custom_cursor(
+        &self,
+        id: gpui::CustomCursorId,
+        spec: gpui::CustomCursorSpec,
+    ) -> Result<()> {
+        self.connection.borrow().register_custom_cursor(id, spec)
+    }
+
+    fn unregister_custom_cursor(&self, id: gpui::CustomCursorId) {
+        self.connection.borrow().unregister_custom_cursor(id)
+    }
+
     fn hide_cursor_until_mouse_moves(&self) {
         self.connection.borrow().hide_cursor_until_mouse_moves()
     }

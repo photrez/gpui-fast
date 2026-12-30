@@ -6,7 +6,10 @@ use crate::{CursorStyle, TestPlatform, Window};
 impl TestPlatform {
     /// The cursor a window last set on the platform.
     pub(crate) fn active_cursor_style(&self) -> CursorStyle {
-        *self.active_cursor.lock()
+        match *self.active_cursor.lock() {
+            crate::ActiveCursor::System(style) => style,
+            _ => CursorStyle::Arrow,
+        }
     }
 }
 

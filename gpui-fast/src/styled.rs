@@ -30,6 +30,12 @@ pub trait Styled: Sized {
     gpui_macros::position_style_methods!();
     gpui_macros::overflow_style_methods!();
     gpui_macros::cursor_style_methods!();
+
+    /// Sets a registered custom cursor to show when the mouse pointer hovers over this element.
+    fn custom_cursor(mut self, id: crate::CustomCursorId) -> Self {
+        self.style().custom_cursor = Some(id);
+        self
+    }
     gpui_macros::border_style_methods!();
     gpui_macros::box_shadow_style_methods!();
 

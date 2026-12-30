@@ -5,6 +5,7 @@
 //! macOS screens have a y axis that goes up from the bottom of the screen and
 //! an origin at the bottom left of the main display.
 
+mod custom_cursor;
 mod display;
 mod display_link;
 mod events;
@@ -40,6 +41,7 @@ use objc2::{
 use objc2_foundation::{NSNotFound, NSString, NSUInteger};
 use std::{ffi::CStr, ops::Range};
 
+pub(crate) use custom_cursor::*;
 pub(crate) use display::*;
 pub(crate) use display_link::*;
 pub(crate) use gpui_platform_apple::{AppleActivity, AppleDispatcher, main_thread_marker};

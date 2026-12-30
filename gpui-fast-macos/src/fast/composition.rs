@@ -638,7 +638,7 @@ unsafe fn native_under_still_pointer(
 }
 
 /// Where the pointer is in `window`, if no other window is above it there.
-unsafe fn pointer_location(window: *mut AnyObject) -> Option<NSPoint> {
+pub(crate) unsafe fn pointer_location(window: *mut AnyObject) -> Option<NSPoint> {
     unsafe {
         let screen: NSPoint = msg_send![class!(NSEvent), mouseLocation];
         let under: NSInteger = msg_send![

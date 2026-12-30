@@ -86,6 +86,7 @@ pub(crate) struct WindowsWindowState {
 
     pub(crate) click_state: ClickState,
     pub(crate) current_cursor: Cell<Option<HCURSOR>>,
+    pub(crate) cursor_registry: Rc<RefCell<WindowsCursorRegistry>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub(crate) cursor_visible: Arc<AtomicBool>,
     pub(crate) nc_button_pressed: Cell<Option<u32>>,
@@ -105,7 +106,7 @@ pub(crate) struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     pub(crate) hwnd: HWND,
-    platform: Weak<WindowsPlatformInner>,
+    pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: crate::fast::drop_target_helper::LazyDropTargetHelper,
@@ -131,7 +132,7 @@ impl WindowsWindowState {
         client_bounds: Bounds<DevicePixels>,
         restore_bounds: Bounds<DevicePixels>,
         fullscreen: Option<StyleAndBounds>,
-        current_cursor: Option<HCURSOR>,
+        cursor_registry: Rc<RefCell<WindowsCursorRegistry>>,
         cursor_visible: Arc<AtomicBool>,
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
@@ -177,6 +178,7 @@ impl WindowsWindowState {
             DirectManipulationHandler::new(hwnd, scale_factor, Arc::clone(&fast_frame_request))
                 .context("initializing Direct Manipulation")?;
 
+        let current_cursor = cursor_registry.borrow_mut().resolve_for_scale(scale_factor);
         Ok(Self {
             origin: Cell::new(origin),
             logical_size: Cell::new(logical_size),
@@ -205,6 +207,7 @@ impl WindowsWindowState {
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
+            cursor_registry,
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
             display: Cell::new(display),
@@ -303,7 +306,7 @@ impl WindowsWindowInner {
             context.client_bounds,
             context.restore_bounds,
             context.fullscreen,
-            context.current_cursor,
+            context.cursor_registry.clone(),
             context.cursor_visible.clone(),
             context.display,
             context.min_size,
@@ -438,7 +441,7 @@ struct WindowCreateContext {
     is_minimizable: bool,
     min_size: Option<Size<Pixels>>,
     executor: ForegroundExecutor,
-    current_cursor: Option<HCURSOR>,
+    cursor_registry: Rc<RefCell<WindowsCursorRegistry>>,
     cursor_visible: Arc<AtomicBool>,
     drop_target_helper: crate::fast::drop_target_helper::LazyDropTargetHelper,
     validation_number: usize,
@@ -471,7 +474,7 @@ impl WindowsWindow {
         let WindowCreationInfo {
             icon,
             executor,
-            current_cursor,
+            cursor_registry,
             cursor_visible,
             drop_target_helper,
             validation_number,
@@ -589,7 +592,7 @@ impl WindowsWindow {
             is_minimizable: params.is_minimizable,
             min_size: params.window_min_size,
             executor,
-            current_cursor,
+            cursor_registry,
             cursor_visible,
             drop_target_helper,
             validation_number,

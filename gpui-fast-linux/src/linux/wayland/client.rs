@@ -413,7 +413,8 @@ pub(crate) struct WaylandClientState {
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
-    cursor_style: Option<CursorStyle>,
+    active_cursor: Option<gpui::ActiveCursor>,
+    applied_cursor_state: Option<(gpui::ActiveCursor, u32)>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
     app_pointer_hidden: bool,
     clipboard: Clipboard,
@@ -867,6 +868,72 @@ impl WaylandClientState {
         self.restore_cursor_after_hide();
     }
 
+    fn focused_scale_millis(&self) -> u32 {
+        let scale = self
+            .mouse_focused_window
+            .as_ref()
+            .map_or(1.0, |window| window.scale().max(1.0));
+        (scale * 1000.0).round() as u32
+    }
+
+    fn apply_cursor_to_compositor(&mut self, cursor: gpui::ActiveCursor, serial: u32) {
+        let scale_millis = self.focused_scale_millis();
+        match cursor {
+            gpui::ActiveCursor::Hidden => {
+                if let Some(wl_pointer) = self.wl_pointer.clone() {
+                    wl_pointer.set_cursor(serial, None, 0, 0);
+                }
+            }
+            gpui::ActiveCursor::System(style) => {
+                if let Some(cursor_shape_device) = &self.cursor_shape_device {
+                    cursor_shape_device.set_shape(serial, to_shape(style));
+                } else if let Some(focused_window) = self.mouse_focused_window.clone()
+                    && let Some(wl_pointer) = self.wl_pointer.clone()
+                {
+                    let scale = focused_window.primary_output_scale();
+                    self.cursor.set_icon(
+                        &wl_pointer,
+                        serial,
+                        cursor_style_to_icon_names(style),
+                        scale,
+                    );
+                }
+            }
+            gpui::ActiveCursor::Custom(id) => {
+                let applied = if let Some(focused_window) = self.mouse_focused_window.clone()
+                    && let Some(wl_pointer) = self.wl_pointer.clone()
+                {
+                    let scale = focused_window.scale();
+                    let qh = self.globals.qh.clone();
+                    self.cursor.set_custom(&wl_pointer, serial, id, scale, &qh)
+                } else {
+                    false
+                };
+                if !applied {
+                    let fallback = self.cursor.custom_fallback(id);
+                    self.apply_cursor_to_compositor(gpui::ActiveCursor::System(fallback), serial);
+                    return;
+                }
+            }
+        }
+        self.applied_cursor_state = Some((cursor, scale_millis));
+    }
+
+    fn reapply_cursor_for_scale_change(&mut self) {
+        if self.cursor_hidden_window.is_some() || self.app_pointer_hidden {
+            return;
+        }
+        let Some(cursor) = self.active_cursor else {
+            return;
+        };
+        let scale_millis = self.focused_scale_millis();
+        if self.applied_cursor_state == Some((cursor, scale_millis)) {
+            return;
+        }
+        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+        self.apply_cursor_to_compositor(cursor, serial.as_raw());
+    }
+
     fn set_app_pointer_hidden(&mut self, hidden: bool) {
         if self.app_pointer_hidden == hidden {
             return;
@@ -874,25 +941,11 @@ impl WaylandClientState {
         self.app_pointer_hidden = hidden;
         if hidden {
             self.blank_pointer_for_app();
-        } else if self.cursor_hidden_window.is_none() {
-            let Some(style) = self.cursor_style else {
-                return;
-            };
+        } else if self.cursor_hidden_window.is_none()
+            && let Some(cursor) = self.active_cursor
+        {
             let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-            if let Some(cursor_shape_device) = &self.cursor_shape_device {
-                cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-            } else if let Some(focused_window) = self.mouse_focused_window.clone() {
-                let Some(wl_pointer) = self.wl_pointer.clone() else {
-                    return;
-                };
-                let scale = focused_window.primary_output_scale();
-                self.cursor.set_icon(
-                    &wl_pointer,
-                    serial.as_raw(),
-                    cursor_style_to_icon_names(style),
-                    scale,
-                );
-            }
+            self.apply_cursor_to_compositor(cursor, serial.as_raw());
         }
     }
 
@@ -900,35 +953,11 @@ impl WaylandClientState {
         if self.cursor_hidden_window.take().is_none() {
             return;
         }
-        let Some(style) = self.cursor_style else {
+        let Some(cursor) = self.active_cursor else {
             return;
         };
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &self.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-            return;
-        }
-        let Some(focused_window) = self.mouse_focused_window.clone() else {
-            log::warn!(
-                "wayland: no focused surface to restore cursor style {:?} after hide; cursor may stay invisible",
-                style
-            );
-            return;
-        };
-        let Some(wl_pointer) = self.wl_pointer.clone() else {
-            log::warn!(
-                "wayland: no wl_pointer to restore cursor style {:?} after hide; cursor may stay invisible",
-                style
-            );
-            return;
-        };
-        let scale = focused_window.primary_output_scale();
-        self.cursor.set_icon(
-            &wl_pointer,
-            serial.as_raw(),
-            cursor_style_to_icon_names(style),
-            scale,
-        );
+        self.apply_cursor_to_compositor(cursor, serial.as_raw());
     }
 }
 
@@ -1114,7 +1143,7 @@ impl WaylandConnection {
             .as_ref()
             .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
 
-        let cursor = Cursor::new(&conn, &globals, 24);
+        let cursor = Cursor::new(&conn, &globals, super::cursor::initial_cursor_size());
 
         let state = Rc::new(RefCell::new(WaylandClientState {
             serial_tracker: SerialTracker::new(),
@@ -1186,7 +1215,8 @@ impl WaylandConnection {
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
             enter_token: None,
-            cursor_style: None,
+            active_cursor: None,
+            applied_cursor_state: None,
             cursor_hidden_window: None,
             app_pointer_hidden: false,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
@@ -1252,6 +1282,8 @@ impl WaylandConnection {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
                             client.cursor.set_size(size);
+                            client.applied_cursor_state = None;
+                            client.reapply_cursor_for_scale_change();
                         }
                     }
                     XDPEvent::TextScaleFactor(scale) => {
@@ -1406,9 +1438,15 @@ impl WaylandConnection {
     }
 
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
+        self.set_active_cursor(gpui::ActiveCursor::System(style));
+    }
+
+    pub(crate) fn set_active_cursor(&self, cursor: gpui::ActiveCursor) {
         let mut state = self.0.borrow_mut();
 
-        let need_update = state.cursor_style != Some(style)
+        let scale_millis = state.focused_scale_millis();
+        let need_update = (state.active_cursor != Some(cursor)
+            || state.applied_cursor_state != Some((cursor, scale_millis)))
             && (state.mouse_focused_window.is_none()
                 || state
                     .mouse_focused_window
@@ -1419,29 +1457,36 @@ impl WaylandConnection {
             return;
         }
 
-        state.cursor_style = Some(style);
+        state.active_cursor = Some(cursor);
 
-        // Don't clobber the invisible cursor; restore reads back from `cursor_style`.
+        // Don't clobber the invisible cursor; restore reads back from `active_cursor`.
         if state.cursor_hidden_window.is_some() || state.app_pointer_hidden {
             return;
         }
 
         let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-        } else if let Some(focused_window) = &state.mouse_focused_window {
-            // cursor-shape-v1 isn't supported, set the cursor using a surface.
-            let wl_pointer = state
-                .wl_pointer
-                .clone()
-                .expect("window is focused by pointer");
-            let scale = focused_window.primary_output_scale();
-            state.cursor.set_icon(
-                &wl_pointer,
-                serial.as_raw(),
-                cursor_style_to_icon_names(style),
-                scale,
-            );
+        state.apply_cursor_to_compositor(cursor, serial.as_raw());
+    }
+
+    pub(crate) fn register_custom_cursor(
+        &self,
+        id: gpui::CustomCursorId,
+        spec: gpui::CustomCursorSpec,
+    ) -> anyhow::Result<()> {
+        self.0.borrow_mut().cursor.register_custom(id, spec);
+        Ok(())
+    }
+
+    pub(crate) fn unregister_custom_cursor(&self, id: gpui::CustomCursorId) {
+        let mut state = self.0.borrow_mut();
+        let fallback = state.cursor.unregister_custom(id);
+        if state.active_cursor == Some(gpui::ActiveCursor::Custom(id)) {
+            let replacement = gpui::ActiveCursor::System(fallback.unwrap_or(CursorStyle::Arrow));
+            state.active_cursor = Some(replacement);
+            if state.cursor_hidden_window.is_none() && !state.app_pointer_hidden {
+                let serial = state.serial_tracker.get(SerialKind::MouseEnter);
+                state.apply_cursor_to_compositor(replacement, serial.as_raw());
+            }
         }
     }
 
@@ -1732,7 +1777,6 @@ delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDevic
 delegate_noop!(WaylandClientStatePtr: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm::WlShm);
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(WaylandClientStatePtr: ignore wl_buffer::WlBuffer);
 delegate_noop!(WaylandClientStatePtr: ignore wl_region::WlRegion);
 delegate_noop!(WaylandClientStatePtr: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
@@ -1777,6 +1821,22 @@ pub(crate) fn get_window(
     state.windows.get(surface_id).cloned()
 }
 
+impl Dispatch<wl_buffer::WlBuffer, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: <wl_buffer::WlBuffer as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            let client = this.get_client();
+            client.borrow_mut().cursor.on_buffer_released(&buffer.id());
+        }
+    }
+}
+
 impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -1792,11 +1852,19 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
         let Some(window) = get_window(&mut state, &surface.id()) else {
             return;
         };
+        let is_scale_event = matches!(event, wl_surface::Event::PreferredBufferScale { .. });
+        let is_focused = state
+            .mouse_focused_window
+            .as_ref()
+            .is_some_and(|focused| focused.ptr_eq(&window));
         #[allow(clippy::mutable_key_type)]
         let outputs = state.outputs.clone();
         drop(state);
 
         window.handle_surface_event(event, outputs);
+        if is_scale_event && is_focused {
+            client.borrow_mut().reapply_cursor_for_scale_change();
+        }
     }
 }
 
@@ -2514,19 +2582,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.enter_token = None;
                     state.after_pointer_motion_hide_logic();
                     if !state.app_pointer_hidden
-                        && let Some(style) = state.cursor_style
+                        && let Some(cursor) = state.active_cursor
                     {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                            cursor_shape_device.set_shape(serial, to_shape(style));
-                        } else {
-                            let scale = window.primary_output_scale();
-                            state.cursor.set_icon(
-                                wl_pointer,
-                                serial,
-                                cursor_style_to_icon_names(style),
-                                scale,
-                            );
-                        }
+                        state.apply_cursor_to_compositor(cursor, serial);
                     }
                     let modifiers = state.modifiers;
                     drop(state);
@@ -2574,28 +2632,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
 
                 if let Some(window) = state.mouse_focused_window.clone() {
                     if window.is_blocked() {
-                        let default_style = CursorStyle::Arrow;
-                        if state.cursor_style != Some(default_style) {
+                        let default_cursor = gpui::ActiveCursor::System(CursorStyle::Arrow);
+                        if state.active_cursor != Some(default_cursor) {
                             let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-                            state.cursor_style = Some(default_style);
-
-                            if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                                cursor_shape_device
-                                    .set_shape(serial.as_raw(), to_shape(default_style));
-                            } else {
-                                // cursor-shape-v1 isn't supported, set the cursor using a surface.
-                                let wl_pointer = state
-                                    .wl_pointer
-                                    .clone()
-                                    .expect("window is focused by pointer");
-                                let scale = window.primary_output_scale();
-                                state.cursor.set_icon(
-                                    &wl_pointer,
-                                    serial.as_raw(),
-                                    cursor_style_to_icon_names(default_style),
-                                    scale,
-                                );
-                            }
+                            state.active_cursor = Some(default_cursor);
+                            state.apply_cursor_to_compositor(default_cursor, serial.as_raw());
                         }
                     }
                     if state
@@ -2946,9 +2987,16 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ObjectId> for Wayland
         let Some(window) = get_window(&mut state, surface_id) else {
             return;
         };
+        let is_focused = state
+            .mouse_focused_window
+            .as_ref()
+            .is_some_and(|focused| focused.ptr_eq(&window));
 
         drop(state);
         window.handle_fractional_scale_event(event);
+        if is_focused {
+            client.borrow_mut().reapply_cursor_for_scale_change();
+        }
     }
 }
 

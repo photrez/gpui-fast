@@ -194,6 +194,22 @@ impl Platform for VisualTestPlatform {
         self.platform.set_cursor_style(style)
     }
 
+    fn set_active_cursor(&self, cursor: crate::ActiveCursor) {
+        self.platform.set_active_cursor(cursor)
+    }
+
+    fn register_custom_cursor(
+        &self,
+        id: crate::CustomCursorId,
+        spec: crate::CustomCursorSpec,
+    ) -> Result<()> {
+        self.platform.register_custom_cursor(id, spec)
+    }
+
+    fn unregister_custom_cursor(&self, id: crate::CustomCursorId) {
+        self.platform.unregister_custom_cursor(id)
+    }
+
     fn hide_cursor_until_mouse_moves(&self) {
         self.platform.hide_cursor_until_mouse_moves();
     }
