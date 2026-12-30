@@ -195,7 +195,7 @@ pub(crate) struct MacPlatformState {
     keyboard_mapper: Rc<MacKeyboardMapper>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
-    cursor_registry: Rc<std::cell::RefCell<MacCursorRegistry>>,
+    cursor_registry: Rc<std::cell::RefCell<crate::MacCursorRegistry>>,
     system_notifications: crate::system_notifications::SystemNotificationState,
 }
 
@@ -264,7 +264,7 @@ impl MacPlatform {
             menus: None,
             keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
-            cursor_registry: Rc::new(std::cell::RefCell::new(MacCursorRegistry::default())),
+            cursor_registry: Rc::new(std::cell::RefCell::new(crate::MacCursorRegistry::default())),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
         Self(state, marker)

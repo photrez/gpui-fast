@@ -361,10 +361,13 @@ impl Drop for X11Connection {
         for token in refresh_tokens {
             state.loop_handle.remove(token);
         }
-        for (_, cursor) in state.custom_cursor_cache.drain() {
-            if let Some(cursor) = cursor {
-                let _ = state.xcb_connection.free_cursor(cursor);
-            }
+        let custom_cursors: Vec<_> = state
+            .custom_cursor_cache
+            .drain()
+            .filter_map(|(_, cursor)| cursor)
+            .collect();
+        for cursor in custom_cursors {
+            let _ = state.xcb_connection.free_cursor(cursor);
         }
         if let Some(cursor) = state.invisible_cursor_cache.take() {
             let _ = state.xcb_connection.free_cursor(cursor);
